@@ -254,7 +254,10 @@ fn init(s: &[u8], pos: &mut usize, t: u8, known: usize, globals: &[Global]) -> R
     };
     let Some(end) = byte(s, pos) else { return Err(MALFORMED) };
     if end != 0x0b {
-        return Err(INVALID);
+        // More than one instruction: an extended constant expression, which comes later than this subset.
+        let extended = end == 0x41 || end == 0x42 || end == 0x23 || end == 0x6a || end == 0x6b || end == 0x6c
+            || end == 0x7c || end == 0x7d || end == 0x7e;
+        return Err(if extended { UNSUPPORTED } else { INVALID });
     }
     Ok(it)
 }

@@ -3,6 +3,8 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
 mod Events
+-- What the verdict claims.
+mod Guarantee
 -- The goals of `cli.rt`.
 pub mod Cli
 -- The goals of `memory.rt`.

@@ -423,7 +423,11 @@ fn same_type(module: &Module, a: usize, b: usize) -> bool {
 
 /// Calls function f, imported or defined.
 #[total]
-fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host, f: usize) -> Result<(), u8> {
+fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host, f: usize) -> Result<(), u8>
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+    ensures input { h.new.input ≡ h.old.input }
+{
     let nimports = inst.module.imports.len();
     if f < nimports {
         let imp = inst.module.imports[f];
@@ -438,7 +442,11 @@ fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host, f: usize) -> Result<
 
 /// One instruction. Gives true when the outermost call has returned.
 #[total]
-fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host) -> Result<bool, u8> {
+fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host) -> Result<bool, u8>
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+    ensures input { h.new.input ≡ h.old.input }
+{
     if m.fi >= inst.module.funcs.len() {
         return Err(INVALID_CODE);
     }
@@ -587,7 +595,11 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host) -> Result<bool, u8> 
 /// Calls function f with these arguments, and runs at most `fuel` instructions. On success, gives
 /// the function's results.
 #[total]
-pub fn invoke(inst: &mut Instance, h: &mut Host, f: usize, values: &[u64], fuel: u64) -> Result<Vec<u64>, u8> {
+pub fn invoke(inst: &mut Instance, h: &mut Host, f: usize, values: &[u64], fuel: u64) -> Result<Vec<u64>, u8>
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+    ensures input { h.new.input ≡ h.old.input }
+{
     let mut m = Machine {
         stack: Vec::new(),
         frames: Vec::new(),

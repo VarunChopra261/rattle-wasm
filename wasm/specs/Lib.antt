@@ -3,6 +3,8 @@
 
 -- What a program from standard input to standard output claims of its system calls
 pub mod Filter
+-- What `Memory`'s contracts leave alone, byte by byte
+pub mod Sandbox
 
 from Prim.Native.Nat use ℕ
 from std.List use List

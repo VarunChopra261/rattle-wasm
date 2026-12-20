@@ -1,0 +1,38 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the verdict claims, written out in full. This fails if `main` loses a clause.
+from RattleGenerated.Prelude use ThisTarget
+mod Guarantee {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ
+from Rattle.wasm.contracts {𝓁} use main-guarantee
+from Rattle.wasm.specs use AnyOutput
+from Rattle.wasm.specs.Filter use Exits, OnCourse
+from Rattle.std.specs.Lemmas.Claims use AlwaysOfCalls, EndsOfCalls
+from RattleDenotation.Platform use Exchange
+from RattleGuarantees.Guarantee use apart_from_reports
+from RattleGenerated.Logic.Special {𝓁} use Both
+from std.Bool use false, true
+from std.List use List
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+-- At every moment, every system call so far was a read of standard input or a write of standard
+-- output. That holds whatever the plugin is and whatever it does.
+abbrev Always : List Exchange → Type 0
+Always = OnCourse AnyOutput
+
+-- At the end, unless a call failed, it read all its input and wrote all its output, and exits with 0.
+abbrev Ends : (status : ℕ) → List Exchange → Type 0
+Ends status calls = Exits (λ input output. (status ≡ 0) × AnyOutput input output) calls status
+
+-- It never panics. (It can still abort if it runs out of memory, as any program can.)
+its_claim : main-guarantee ≡ λ _. apart_from_reports (record {
+  always = AlwaysOfCalls Always;
+  ensures = EndsOfCalls Always λ status calls. Both (Unit {0}) (Ends status calls);
+  may_panic = false;
+  total = none;
+  detaches = true;
+  limit = none;
+})
+its_claim = refl

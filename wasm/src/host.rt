@@ -96,7 +96,9 @@ fn room(h: &Host, n: usize) -> Result<(), u8> {
 
 /// Calls host function `id`, whose `np` arguments are on the stack, and leaves its result there.
 #[total]
-pub fn call(h: &mut Host, mem: &mut Memory, id: u8, np: usize, stack: &mut Vec<u64>) -> Result<(), u8> {
+pub fn call(h: &mut Host, mem: &mut Memory, id: u8, np: usize, stack: &mut Vec<u64>) -> Result<(), u8>
+    ensures input { h.new.input ≡ h.old.input }
+{
     if id == PRINT {
         let len = lo(stack.pop())?;
         let ptr = lo(stack.pop())?;
