@@ -133,6 +133,12 @@ impl Memory {
         self.pages
     }
 
+    /// How many more pages `grow` could add.
+    #[total]
+    pub fn room(&self) -> usize {
+        if self.pages > self.max { 0 } else { self.max - self.pages }
+    }
+
     /// Adds `delta` pages of zeros, if the memory stays within its maximum, and gives the old size in
     /// pages. Otherwise it changes nothing.
     #[total]

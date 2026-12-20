@@ -25,6 +25,11 @@ pub const TOO_LARGE: u8 = 5;
 pub const MAX_LOCALS: usize = 50_000;
 pub const MAX_TABLE: usize = 1 << 20;
 
+/// The largest module accepted, in bytes. Decoding takes memory in proportion to a module's size
+/// (about 33 bytes per byte at worst), so this bounds what a module can make the runner allocate
+/// before a single instruction runs.
+pub const MAX_MODULE: usize = 8 << 20;
+
 /// An element segment's null reference.
 pub const NULL_ITEM: u32 = u32::MAX;
 
@@ -582,6 +587,9 @@ pub fn decode(b: &[u8]) -> Result<Module, u8> {
         elems: Vec::new(),
         datas: Vec::new(),
     };
+    if b.len() > MAX_MODULE {
+        return Err(TOO_LARGE);
+    }
     if b.len() < 8 || b[0] != 0 || b[1] != 0x61 || b[2] != 0x73 || b[3] != 0x6d {
         return Err(MALFORMED);
     }

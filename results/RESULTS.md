@@ -1,5 +1,28 @@
 # Results
 
+## On branch `fuel-by-work`
+
+Made on 2026-12-20 after the testing team's stress test, with the verified build
+`bin/wasm-run-linux-x86_64`, SHA-256 `5dbcf9aa98f112a4363691f18b4121e9debf8f840858c5d157ebb5f4ae41af77`
+(proving again gives the same bytes). Fuel is now charged by work (see `docs/PROOFS.md`, How fuel is
+counted) and modules over 8 MiB are refused. `FUZZ=20000 scripts/test-all.sh out/wasm`:
+
+| Check | Result |
+|---|---|
+| Proof | every goal proved; two new planted bugs refused (see `docs/PROOFS.md`) |
+| Official tests | 20,369 passed, 0 failed, 884 out of scope (as before) |
+| Attacks | 39 of 39 contained, 6 of them new: five bulk shapes that ran for hours on little fuel before now run out of 10^8 fuel in 0.36 to 1.02 s, and a 9 MiB module is refused |
+| Against Wasmtime (seed 1) | 20,000 of 20,000 agree, 44,816 calls |
+| Damaged modules (seed 1) | 20,000, no failures |
+| Sample plugins | right output; SHA-256 of 10 MB in 6.2 s (5.8 s before) |
+
+An earlier draft charged a `memory.grow` that fails for the pages it asked for, and 9 of 5,000 random
+modules then ran out of fuel where Wasmtime didn't; a failed grow now costs nothing extra.
+
+Not changed yet: the plugin's input is still copied into the host (the testing team's third finding).
+
+## The first build
+
 Made on 2026-12-20 with the verified build `bin/wasm-run-linux-x86_64`, SHA-256
 `2ebc0d0300ffe14f99c183ccf8213523ae6fe005425b24089b2e99e3829ec64d`, proved with Rattle commit
 `3237c1496bb7566637d2bacf51c67d8c984d4e56`. Proving again gives the same bytes.

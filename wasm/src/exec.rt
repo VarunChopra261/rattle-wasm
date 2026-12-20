@@ -3,7 +3,7 @@
 
 //! The interpreter. It runs a plugin's code on explicit stacks (never recursing on the host's own
 //! stack), checks at run time everything that a valid module would guarantee, and stops after `fuel`
-//! instructions. Every function here is `#[total]`: Rattle proves that each call ends and never panics.
+//! instructions' worth of fuel. Every function here is `#[total]`: Rattle proves that each call ends and never panics.
 //! A plugin's memory is reached only through `Memory`'s methods.
 
 use crate::compile::is_numeric;
@@ -90,6 +90,30 @@ fn flag(b: bool) -> u64
     ensures { result ≤ 1 }
 {
     if b { 1 } else { 0 }
+}
+
+/// How many bytes one unit of fuel pays for, when an instruction or a host function moves, fills or
+/// zeroes memory. Every instruction costs one unit, and such work costs one more per this many bytes,
+/// paid before the work is done, so that fuel bounds a call's work and not only its instructions.
+pub const BYTES_PER_FUEL: u64 = 64;
+
+/// Takes `n` units of fuel, or stops the call if there aren't that many left.
+#[total]
+pub fn charge(fuel: &mut u64, n: u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    if *fuel < n {
+        *fuel = 0;
+        return Err(FUEL);
+    }
+    *fuel -= n;
+    Ok(())
+}
+
+/// The fuel for moving `bytes` bytes.
+#[total]
+pub fn for_bytes(bytes: u64) -> u64 {
+    bytes / BYTES_PER_FUEL
 }
 
 #[total]
@@ -279,12 +303,18 @@ fn store(mem: &mut Memory, op: u8, offset: u32, addr: u32, value: u64) -> Result
 
 /// Instructions on memory as a whole.
 #[total]
-fn memory_op(stack: &mut Vec<u64>, mem: &mut Memory, op: u8) -> Result<(), u8> {
+fn memory_op(stack: &mut Vec<u64>, mem: &mut Memory, op: u8, fuel: &mut u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+{
     if op == 0x3f {
         return push(stack, mem.pages() as u64);
     }
     if op == 0x40 {
         let delta = lo(pop(stack)?);
+        // New pages are zeroed: 64 KiB each. A grow that fails does no work, and costs nothing more.
+        if delta as usize <= mem.room() {
+            charge(fuel, for_bytes(delta as u64 * 65536))?;
+        }
         let r = match mem.grow(delta) {
             Some(old) => old as u64,
             None => 0xffff_ffff,
@@ -294,6 +324,12 @@ fn memory_op(stack: &mut Vec<u64>, mem: &mut Memory, op: u8) -> Result<(), u8> {
     let n = lo(pop(stack)?);
     let src = lo(pop(stack)?);
     let d = lo(pop(stack)?);
+    // Out of bounds traps before any fuel is taken, as it would with fuel counted per instruction.
+    let len = mem.len() as u64;
+    if d as u64 + n as u64 > len || (op == 0xF0 && src as u64 + n as u64 > len) {
+        return Err(OUT_OF_BOUNDS);
+    }
+    charge(fuel, for_bytes(n as u64))?;
     let ok = if op == 0xF0 { mem.copy(d, src, n) } else { mem.fill(d, (src & 0xff) as u8, n) };
     if ok { Ok(()) } else { Err(OUT_OF_BOUNDS) }
 }
@@ -333,13 +369,16 @@ fn push_label(m: &mut Machine, label: Label) -> Result<(), u8> {
 
 /// A branch to the block `depth` levels out.
 #[total]
-fn branch(m: &mut Machine, depth: usize) -> Result<(), u8> {
+fn branch(m: &mut Machine, depth: usize, fuel: &mut u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+{
     let n = m.labels.len();
     if m.label_base > n || depth >= n - m.label_base {
         return Err(INVALID_CODE);
     }
     let at = n - 1 - depth;
     let label = m.labels[at];
+    charge(fuel, label.arity as u64 / 8)?;
     keep(&mut m.stack, label.height, label.arity)?;
     m.labels.truncate(at);
     m.pc = label.cont;
@@ -361,8 +400,11 @@ fn results_of(module: &Module, fi: usize) -> Result<usize, u8> {
 
 /// Returns from the running function. Gives true if that was the outermost call.
 #[total]
-fn ret(m: &mut Machine, module: &Module) -> Result<bool, u8> {
+fn ret(m: &mut Machine, module: &Module, fuel: &mut u64) -> Result<bool, u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+{
     let nr = results_of(module, m.fi)?;
+    charge(fuel, nr as u64 / 8)?;
     keep(&mut m.stack, m.locals, nr)?;
     m.labels.truncate(m.label_base);
     let Some(f) = m.frames.pop() else { return Err(INVALID_CODE) };
@@ -376,7 +418,9 @@ fn ret(m: &mut Machine, module: &Module) -> Result<bool, u8> {
 
 /// Calls the module's own function k, whose arguments are on the stack.
 #[total]
-fn enter(m: &mut Machine, module: &Module, k: usize) -> Result<(), u8> {
+fn enter(m: &mut Machine, module: &Module, k: usize, fuel: &mut u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+{
     if k >= module.funcs.len() {
         return Err(INVALID_CODE);
     }
@@ -397,6 +441,8 @@ fn enter(m: &mut Machine, module: &Module, k: usize) -> Result<(), u8> {
     if len > MAX_STACK || func.locals > MAX_STACK - len {
         return Err(CALL_STACK);
     }
+    // Each local is zeroed: 8 bytes.
+    charge(fuel, for_bytes(func.locals as u64 * 8))?;
     let mut i = 0;
     while i < func.locals {
         m.stack.push(0);
@@ -412,6 +458,16 @@ fn enter(m: &mut Machine, module: &Module, k: usize) -> Result<(), u8> {
     Ok(())
 }
 
+/// How many values a type lists, as bytes.
+#[total]
+fn type_size(module: &Module, t: usize) -> u64 {
+    if t >= module.types.len() {
+        return 0;
+    }
+    let ty = &module.types[t];
+    ty.params.len() as u64 + ty.results.len() as u64
+}
+
 /// Whether two types are the same.
 #[total]
 fn same_type(module: &Module, a: usize, b: usize) -> bool {
@@ -425,7 +481,8 @@ fn same_type(module: &Module, a: usize, b: usize) -> bool {
 
 /// Calls function f, imported or defined.
 #[total]
-fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host, f: usize) -> Result<(), u8>
+fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host, f: usize, fuel: &mut u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
     ensures code { inst.new.module ≡ inst.old.module }
     ensures table { inst.new.table ≡ inst.old.table }
     ensures input { h.new.input ≡ h.old.input }
@@ -437,14 +494,15 @@ fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host, f: usize) -> Result<
             return Err(INVALID_CODE);
         }
         let np = inst.module.types[imp.ty].params.len();
-        return host::call(h, &mut inst.memory, imp.host, np, &mut m.stack);
+        return host::call(h, &mut inst.memory, imp.host, np, &mut m.stack, fuel);
     }
-    enter(m, &inst.module, f - nimports)
+    enter(m, &inst.module, f - nimports, fuel)
 }
 
 /// One instruction. Gives true when the outermost call has returned.
 #[total]
-fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host) -> Result<bool, u8>
+fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host, fuel: &mut u64) -> Result<bool, u8>
+    ensures fuel { fuel.new ≤ fuel.old }
     ensures code { inst.new.module ≡ inst.old.module }
     ensures table { inst.new.table ≡ inst.old.table }
     ensures input { h.new.input ≡ h.old.input }
@@ -474,7 +532,7 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host) -> Result<bool, u8>
         let addr = lo(pop(&mut m.stack)?);
         store(&mut inst.memory, op, ins.a, addr, v)?;
     } else if op == 0x3f || op == 0x40 || op == 0xF0 || op == 0xF1 {
-        memory_op(&mut m.stack, &mut inst.memory, op)?;
+        memory_op(&mut m.stack, &mut inst.memory, op, fuel)?;
     } else if op == 0xF2 {
         let n = lo(pop(&mut m.stack)?) as usize;
         let from = lo(pop(&mut m.stack)?) as usize;
@@ -485,9 +543,10 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host) -> Result<bool, u8>
         }
         let bytes = &inst.module.datas[k].bytes;
         let have = if inst.dropped[k] { 0 } else { bytes.len() };
-        if from > have || n > have - from {
+        if from > have || n > have - from || d as u64 + n as u64 > inst.memory.len() as u64 {
             return Err(OUT_OF_BOUNDS);
         }
+        charge(fuel, for_bytes(n as u64))?;
         // The bytes go in through `Memory::write`, like any store.
         if !inst.memory.write(d, 0, &bytes[from..from + n]) {
             return Err(OUT_OF_BOUNDS);
@@ -567,18 +626,18 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host) -> Result<bool, u8>
         m.pc = ins.x;
     } else if op == 0x0b {
         if ins.a == 1 {
-            return ret(m, &inst.module);
+            return ret(m, &inst.module, fuel);
         }
         if m.labels.len() <= m.label_base {
             return Err(INVALID_CODE);
         }
         m.labels.pop();
     } else if op == 0x0c {
-        branch(m, ins.a as usize)?;
+        branch(m, ins.a as usize, fuel)?;
     } else if op == 0x0d {
         let c = lo(pop(&mut m.stack)?);
         if c != 0 {
-            branch(m, ins.a as usize)?;
+            branch(m, ins.a as usize, fuel)?;
         }
     } else if op == 0x0e {
         let i = lo(pop(&mut m.stack)?);
@@ -592,11 +651,11 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host) -> Result<bool, u8>
             return Err(INVALID_CODE);
         }
         let depth = targets[at] as usize;
-        branch(m, depth)?;
+        branch(m, depth, fuel)?;
     } else if op == 0x0f {
-        return ret(m, &inst.module);
+        return ret(m, &inst.module, fuel);
     } else if op == 0x10 {
-        call(m, inst, h, ins.a as usize)?;
+        call(m, inst, h, ins.a as usize, fuel)?;
     } else if op == 0x11 {
         let i = lo(pop(&mut m.stack)?) as usize;
         if i >= inst.table.len() {
@@ -607,10 +666,12 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host) -> Result<bool, u8>
             return Err(UNINITIALIZED);
         }
         let Some(t) = inst.module.type_of(f) else { return Err(INVALID_CODE) };
+        // Comparing the types reads their lists of values.
+        charge(fuel, for_bytes(type_size(&inst.module, t)))?;
         if !same_type(&inst.module, t, ins.a as usize) {
             return Err(SIGNATURE);
         }
-        call(m, inst, h, f)?;
+        call(m, inst, h, f, fuel)?;
     } else {
         return Err(INVALID_CODE);
     }
@@ -641,16 +702,16 @@ pub fn invoke(inst: &mut Instance, h: &mut Host, f: usize, values: &[u64], fuel:
         i += 1;
     }
     let nimports = inst.module.imports.len();
+    let mut left = fuel;
     if f < nimports {
-        call(&mut m, inst, h, f)?;
+        call(&mut m, inst, h, f, &mut left)?;
         let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _ } = m;
         return Ok(stack);
     }
-    enter(&mut m, &inst.module, f - nimports)?;
-    let mut left = fuel;
+    enter(&mut m, &inst.module, f - nimports, &mut left)?;
     while left > 0 {
         left -= 1;
-        if step(&mut m, inst, h)? {
+        if step(&mut m, inst, h, &mut left)? {
             let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _ } = m;
             return Ok(stack);
         }

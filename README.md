@@ -39,8 +39,9 @@ tools/wasm-run PLUGIN.wasm [--call NAME] [ARG ...] [--fuel N] [--pages N] < inpu
 ```
 
 The plugin's input comes from standard input. `--call` names the exported function (default `run`),
-each `ARG` is a number or `TYPE:VALUE` (`i64:5`, `f64:2.5`), `--fuel` limits the instructions (default
-10 billion), and `--pages` limits memory in 64 KiB pages (default 4096, 256 MiB).
+each `ARG` is a number or `TYPE:VALUE` (`i64:5`, `f64:2.5`), `--fuel` limits the work a call may do (default
+10 billion units: one per instruction, plus one per 64 bytes that an instruction or host call moves,
+fills or zeroes; see `docs/PROOFS.md`), and `--pages` limits memory in 64 KiB pages (default 4096, 256 MiB).
 
 A plugin may import these functions from `env`:
 

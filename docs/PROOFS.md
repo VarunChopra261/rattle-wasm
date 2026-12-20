@@ -16,7 +16,7 @@ of that build. Nothing in the crate is `unsafe`, unproved or assumed as an axiom
 | A call of a plugin can't change the module's code, its table, or the plugin's input. | `exec::invoke`'s contract (`code`, `table`, `input`) |
 | The program's own code makes no system calls but reads of standard input and writes of standard output, whatever the plugin does. When it exits with 0, it read all its input and wrote all its output. | `main`'s contract, pinned in `wasm/proofs/Guarantee.antt` |
 | It never panics, and has no undefined behaviour, for any input. So a plugin can't corrupt the host's memory. | `#![never_panics]` and the verdict |
-| Decoding, compiling and running are total: every call of a plugin ends, after at most its fuel in instructions. | every function but `main` and the two of `cli.rt` is `#[total]`; measures in `wasm/proofs/Invariants.antt` |
+| Decoding, compiling and running are total: every call of a plugin ends, after at most its fuel in steps, and fuel is only ever taken away. | every function but `main` and the two of `cli.rt` is `#[total]`; measures in `wasm/proofs/Invariants.antt` |
 
 How the pieces fit: a plugin is data that the interpreter reads, and Rattle proves the interpreter free
 of undefined behaviour, so nothing a plugin does can reach memory except through the interpreter's own
@@ -44,6 +44,8 @@ Each of these bugs was planted in a copy of the code, and Rattle refused to buil
 | `local.get` without its bounds check | `exec::step` (index out of bounds) |
 | `call_indirect` without the table's bounds check | `exec::step` |
 | the interpreter's loop without a fuel limit | `exec::invoke` (no measure falls) |
+| `charge` adds the fuel it should take away | `exec::charge`'s contract |
+| `step` without its promise that fuel only goes down | `exec::invoke` (no measure falls) |
 | `Guarantee.antt` claims that `main` may panic | `Guarantee.antt` |
 
 One more planted change built fine, as it should: dropping the check that a local's index is below
@@ -62,6 +64,21 @@ it would only let an invalid module read its own stack.
 Not claimed: that a valid module computes the right answer (that is tested, against the spec and
 Wasmtime), how fast it runs, or anything about side channels such as timing.
 
+## How fuel is counted
+
+Every instruction costs one unit of fuel. Work that one instruction or host call does in bulk costs one
+more unit per 64 bytes, paid before the work is done: `memory.fill`, `memory.copy`, `memory.init`,
+`memory.grow` (per 64 KiB page zeroed, and nothing more when the grow fails), `env.print` and `env.input_read`, calling a function (per 8
+locals zeroed), a branch or return (per 8 values moved) and `call_indirect` (per value type compared).
+A bulk operation that would go out of bounds traps first, before any fuel is taken.
+
+The proofs show that every call ends and that fuel only goes down (`exec::charge`'s contract, and the
+`fuel` clause on `step`, `call`, `enter`, `ret`, `branch`, `memory_op` and `host::call`). How long a unit
+of fuel takes is tested, not proved: on the machine that wrote this, 10^8 units took under 1.1 s for a
+plain loop and for every bulk shape (`tests/attacks/run_attacks.py`, the `bulk-` and `many-locals`
+cases). Before this change fuel counted instructions only, and one `memory.fill` of 256 MiB cost one
+unit; the testing team measured up to 6 ms per unit that way.
+
 ## The limits a plugin runs under
 
 | Limit | Value | When it is hit |
@@ -71,5 +88,7 @@ Wasmtime), how fast it runs, or anything about side channels such as timing.
 | Calls in progress | 20,000 | trap `call stack exhausted` |
 | Values on the stack | 1,048,576 | trap `value stack exhausted` (or `call stack exhausted` on a call) |
 | Output | 64 MiB | trap `output limit reached` |
+| Module size | 8 MiB | module refused (`too large`) |
 | Locals per function | 50,000 | module refused |
+| Parameters or results of a block (`block`, `loop`, `if`) whose type names a function type | 1,000 each | module refused (`unsupported`) |
 | Table size | 1,048,576 | module refused |

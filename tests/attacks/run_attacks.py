@@ -145,6 +145,26 @@ RAW = [
 INPUT = bytes(range(200))
 
 
+# Work that one instruction or host call can do in bulk. With fuel charged by the work, each must run
+# out of fuel quickly; with fuel charged per instruction, these ran for hours.
+# (name, what it tries, module, export)
+BIG_INPUT = 1 << 26
+TIMED = [
+    ("bulk-fill", "a loop of memory.fill over 256 MiB",
+     '(memory 4096) (func (export "go") (loop (memory.fill (i32.const 0) (i32.const 7) (i32.const 268435456)) (br 0)))'),
+    ("bulk-copy", "a loop of memory.copy over 128 MiB",
+     '(memory 4096) (func (export "go") (loop (memory.copy (i32.const 0) (i32.const 134217728) (i32.const 134217728)) (br 0)))'),
+    ("bulk-init", "a loop of memory.init from a data segment",
+     '(memory 1) (data $d "abcdefgh") (func (export "go") (loop (memory.init $d (i32.const 0) (i32.const 0) (i32.const 8)) (br 0)))'),
+    ("bulk-input", "a loop reading 64 MiB of input each time",
+     '(import "env" "input_read" (func $r (param i32 i32 i32) (result i32))) (memory 1024)'
+     ' (func (export "go") (loop (drop (call $r (i32.const 0) (i32.const 0) (i32.const 67108864))) (br 0)))'),
+    ("many-locals", "a loop calling a function with 49,000 locals",
+     '(func $big (local ' + " ".join(["i64"] * 49000) + ')) (func (export "go") (loop (call $big) (br 0)))'),
+]
+TIME_LIMIT = 10  # seconds for 10^8 fuel; it takes under a second on the machine that wrote this
+
+
 def run(runner, module, calls, echo=False):
     r = subprocess.run([runner], input=w.job(module, calls, input_bytes=INPUT, echo=echo, cap=65536),
                        capture_output=True, timeout=300)
@@ -185,7 +205,38 @@ def main():
         ok = rc == 0 and got == want
         failures += not ok
         print(f"{'pass' if ok else 'FAIL'}  {name:24} {what}: {got}")
-    print(f"{len(ATTACKS) + len(RAW) - failures} of {len(ATTACKS) + len(RAW)} attacks contained as expected")
+    import time
+    for name, what, body in TIMED:
+        with tempfile.NamedTemporaryFile(suffix=".wat", mode="w", delete=False) as f:
+            f.write("(module " + body + ")")
+        module = subprocess.run(["wasm-tools", "parse", f.name], capture_output=True, check=True).stdout
+        os.unlink(f.name)
+        start = time.monotonic()
+        try:
+            r = subprocess.run([runner], input=w.job(module, [("invoke", "go", [], 10**8)], input_bytes=bytes(BIG_INPUT),
+                               echo=False, cap=65536), capture_output=True, timeout=TIME_LIMIT * 3)
+            lines = r.stdout.decode(errors="replace").splitlines()
+            got = lines[1] if len(lines) > 1 else ""
+        except subprocess.TimeoutExpired:
+            got = "still running"
+        took = time.monotonic() - start
+        ok = got == "trap: out of fuel" and took < TIME_LIMIT
+        failures += not ok
+        print(f"{'pass' if ok else 'FAIL'}  {name:24} {what}: {got} after {took:.2f} s")
+    body = bytes([1]) + b"x" + bytes(9 << 20)  # a custom section named "x", 9 MiB of zeros
+    n, size = len(body), b""
+    while True:
+        size += bytes([(n & 0x7f) | (0x80 if n > 0x7f else 0)])
+        n >>= 7
+        if not n:
+            break
+    big = b"\0asm\1\0\0\0" + bytes([0]) + size + body
+    rc, lines, _ = run(runner, big, [("invoke", "go", [], 1000)])
+    ok = rc == 0 and lines[:1] == ["module: error: too large"]
+    failures += not ok
+    print(f"{'pass' if ok else 'FAIL'}  {'module-9-MiB':24} a 9 MiB module: {lines[0] if lines else ''}")
+    total = len(ATTACKS) + len(RAW) + len(TIMED) + 1
+    print(f"{total - failures} of {total} attacks contained as expected")
     return 1 if failures else 0
 
 

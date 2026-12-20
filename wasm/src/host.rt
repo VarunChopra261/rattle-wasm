@@ -11,7 +11,7 @@
 //!   starting at byte `from`, into memory at dst, and gives how many it copied.
 //! - `spectest.print*` take any arguments and do nothing, for WebAssembly's own tests.
 
-use crate::exec::{OUTPUT_LIMIT, OUT_OF_BOUNDS, INVALID_CODE};
+use crate::exec::{OUTPUT_LIMIT, OUT_OF_BOUNDS, INVALID_CODE, charge, for_bytes};
 use crate::memory::Memory;
 use crate::module::{FuncType, I32, I64, same};
 use crate::text;
@@ -96,13 +96,15 @@ fn room(h: &Host, n: usize) -> Result<(), u8> {
 
 /// Calls host function `id`, whose `np` arguments are on the stack, and leaves its result there.
 #[total]
-pub fn call(h: &mut Host, mem: &mut Memory, id: u8, np: usize, stack: &mut Vec<u64>) -> Result<(), u8>
+pub fn call(h: &mut Host, mem: &mut Memory, id: u8, np: usize, stack: &mut Vec<u64>, fuel: &mut u64) -> Result<(), u8>
     ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
 {
     if id == PRINT {
         let len = lo(stack.pop())?;
         let ptr = lo(stack.pop())?;
         let Some(bytes) = mem.read(ptr, 0, len as usize) else { return Err(OUT_OF_BOUNDS) };
+        charge(fuel, for_bytes(len as u64))?;
         if h.echo {
             room(h, bytes.len())?;
             let mut i = 0;
@@ -138,6 +140,10 @@ pub fn call(h: &mut Host, mem: &mut Memory, id: u8, np: usize, stack: &mut Vec<u
         let have = h.input.len();
         let start = if from < have { from } else { have };
         let n = if len < have - start { len } else { have - start };
+        if dst as u64 + n as u64 > mem.len() as u64 {
+            return Err(OUT_OF_BOUNDS);
+        }
+        charge(fuel, for_bytes(n as u64))?;
         if !mem.write(dst, 0, &h.input[start..start + n]) {
             return Err(OUT_OF_BOUNDS);
         }
