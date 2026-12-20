@@ -1,0 +1,36 @@
+// Copyright 2026 Varun Chopra
+// SPDX-License-Identifier: Apache-2.0
+
+//! wasm-run: runs a WebAssembly plugin, read with its job from standard input, and writes what it
+//! printed and what its calls gave to standard output.
+//!
+//! The verdict is `main`'s contract: the program's only system calls are reads of standard input and
+//! writes of standard output, whatever the plugin does, so a plugin can't open a file, a socket or a
+//! process. It never panics. `job::run` is total: every call of a plugin ends, within its fuel.
+//! Inside, `memory.rt` proves that a plugin reads and writes only its own linear memory.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod cli;
+mod compile;
+mod exec;
+mod host;
+mod job;
+mod memory;
+mod module;
+mod reader;
+mod text;
+
+ghost { from Rattle.wasm.specs.Filter use Exits, OnCourse };
+ghost { from Rattle.std.specs.System.Io use Own, all_calls };
+
+fn main() -> u8
+    always io { Own (OnCourse specs.AnyOutput) io.log }
+    ensures io { Exits (λ input output. (result ≡ 0) × specs.AnyOutput input output) (all_calls io.log) result }
+{
+    let Some(input) = cli::read_input() else {
+        return cli::CALL_FAILED
+    };
+    cli::write_output(&job::run(&input))
+}

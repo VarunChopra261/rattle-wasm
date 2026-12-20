@@ -1,0 +1,238 @@
+// Copyright 2026 Varun Chopra
+// SPDX-License-Identifier: Apache-2.0
+
+//! A job, read whole from standard input: a module, the plugin's input, and the calls to make.
+//!
+//! The format, with numbers little-endian: `WJOB`, a u32 length and the module's bytes, a u32 length
+//! and the input's bytes, a u32 cap on memory in pages, a u8 of flags (1: let the plugin's prints
+//! through), a u64 of fuel for the start function, a u32 count of calls, and then each call:
+//! a u8 kind (1: call an export, 2: read an exported global), a u32 length and the export's name,
+//! and for a call, a u32 count of arguments, each a u8 type (0x7f i32, 0x7e i64) and its u64 bits,
+//! then a u64 of fuel: the most instructions it may run.
+//!
+//! The output is text. First a line `module: ok`, or `module: error: ...` or `module: trap: ...`;
+//! then a line for each call: `ok`, followed by each result as ` i32:N` or ` i64:N` (N the bits as an
+//! unsigned decimal), or `trap: ...`, or `error: ...`. A plugin's prints come between.
+
+use crate::exec;
+use crate::exec::Instance;
+use crate::host::Host;
+use crate::module;
+use crate::module::{Module, I32, I64};
+use crate::reader::{byte, bytes};
+use crate::text::{push_dec, push_str};
+
+#[total]
+fn u32_le(b: &[u8], pos: &mut usize) -> Option<u32> {
+    let Some(s) = bytes(b, pos, 4) else { return None };
+    if s.len() != 4 { return None }
+    Some((s[0] as u32) | ((s[1] as u32) << 8) | ((s[2] as u32) << 16) | ((s[3] as u32) << 24))
+}
+
+#[total]
+fn u64_le(b: &[u8], pos: &mut usize) -> Option<u64> {
+    let Some(low) = u32_le(b, pos) else { return None };
+    let Some(high) = u32_le(b, pos) else { return None };
+    Some((low as u64) | ((high as u64) << 32))
+}
+
+#[total]
+fn decode_error(out: &mut Vec<u8>, code: u8) {
+    push_str(out, b"module: error: ");
+    push_str(out, if code == module::MALFORMED { b"malformed" as &[u8] }
+        else if code == module::UNSUPPORTED { b"unsupported feature" }
+        else if code == module::UNKNOWN_IMPORT { b"unknown import" }
+        else if code == module::TOO_LARGE { b"too large" }
+        else { b"invalid" });
+    out.push(b'\n');
+}
+
+#[total]
+pub fn trap_message(code: u8) -> &'static [u8] {
+    if code == exec::UNREACHABLE { b"unreachable" }
+    else if code == exec::DIVIDE_BY_ZERO { b"integer divide by zero" }
+    else if code == exec::OVERFLOW { b"integer overflow" }
+    else if code == exec::OUT_OF_BOUNDS { b"out of bounds memory access" }
+    else if code == exec::UNDEFINED_ELEMENT { b"undefined element" }
+    else if code == exec::UNINITIALIZED { b"uninitialized element" }
+    else if code == exec::SIGNATURE { b"indirect call type mismatch" }
+    else if code == exec::CALL_STACK { b"call stack exhausted" }
+    else if code == exec::VALUE_STACK { b"value stack exhausted" }
+    else if code == exec::FUEL { b"out of fuel" }
+    else if code == exec::TABLE_BOUNDS { b"out of bounds table access" }
+    else if code == exec::OUTPUT_LIMIT { b"output limit reached" }
+    else { b"invalid code" }
+}
+
+#[total]
+fn trap(out: &mut Vec<u8>, code: u8) {
+    push_str(out, b"trap: ");
+    push_str(out, trap_message(code));
+    out.push(b'\n');
+}
+
+/// The export of this kind with this name.
+#[total]
+fn find_export(m: &Module, name: &[u8], kind: u8) -> Option<usize> {
+    let mut i = 0;
+    while i < m.exports.len() {
+        let e = &m.exports[i];
+        if e.kind == kind && module::same(&e.name, name) {
+            return Some(e.index);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[total]
+fn push_value(out: &mut Vec<u8>, t: u8, v: u64) {
+    if t == I64 {
+        push_str(out, b" i64:");
+        push_dec(out, v);
+    } else {
+        push_str(out, b" i32:");
+        push_dec(out, v & 0xffff_ffff);
+    }
+}
+
+/// One call of an export. Gives false if the job is malformed.
+#[total]
+fn invoke(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host) -> bool {
+    let Some(len) = u32_le(job, pos) else { return false };
+    let Some(name) = bytes(job, pos, len as usize) else { return false };
+    let Some(argc) = u32_le(job, pos) else { return false };
+    if argc > 10_000 {
+        return false;
+    }
+    let mut args: Vec<u64> = Vec::new();
+    let mut types: Vec<u8> = Vec::new();
+    for _ in 0..argc {
+        let Some(t) = byte(job, pos) else { return false };
+        let Some(v) = u64_le(job, pos) else { return false };
+        types.push(t);
+        args.push(if t == I32 { v & 0xffff_ffff } else { v });
+    }
+    let Some(fuel) = u64_le(job, pos) else { return false };
+    let Some(f) = find_export(&inst.module, name, 0) else {
+        push_str(&mut h.out, b"error: no such function\n");
+        return true;
+    };
+    let Some(t) = inst.module.type_of(f) else {
+        push_str(&mut h.out, b"error: no such function\n");
+        return true;
+    };
+    if t >= inst.module.types.len() || !module::same(&inst.module.types[t].params, &types) {
+        push_str(&mut h.out, b"error: wrong arguments\n");
+        return true;
+    }
+    match exec::invoke(inst, h, f, &args, fuel) {
+        Ok(results) => {
+            let rt = &inst.module.types[t].results;
+            if results.len() != rt.len() {
+                trap(&mut h.out, exec::INVALID_CODE);
+                return true;
+            }
+            push_str(&mut h.out, b"ok");
+            let mut i = 0;
+            while i < results.len() && i < rt.len() {
+                push_value(&mut h.out, rt[i], results[i]);
+                i += 1;
+            }
+            h.out.push(b'\n');
+        }
+        Err(code) => trap(&mut h.out, code),
+    }
+    true
+}
+
+/// Reading an exported global. Gives false if the job is malformed.
+#[total]
+fn get(job: &[u8], pos: &mut usize, inst: &Instance, out: &mut Vec<u8>) -> bool {
+    let Some(len) = u32_le(job, pos) else { return false };
+    let Some(name) = bytes(job, pos, len as usize) else { return false };
+    let Some(g) = find_export(&inst.module, name, 3) else {
+        push_str(out, b"error: no such global\n");
+        return true;
+    };
+    if g >= inst.globals.len() || g >= inst.module.globals.len() {
+        push_str(out, b"error: no such global\n");
+        return true;
+    }
+    push_str(out, b"ok");
+    push_value(out, inst.module.globals[g].ty, inst.globals[g]);
+    out.push(b'\n');
+    true
+}
+
+/// Runs a job and gives its output.
+#[total]
+pub fn run(job: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos = 0;
+    let Some(magic) = bytes(job, &mut pos, 4) else {
+        push_str(&mut out, b"error: not a job\n");
+        return out;
+    };
+    if !module::same(magic, b"WJOB") {
+        push_str(&mut out, b"error: not a job\n");
+        return out;
+    }
+    let Some(mlen) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
+    let Some(wasm) = bytes(job, &mut pos, mlen as usize) else { push_str(&mut out, b"error: bad job\n"); return out };
+    let Some(ilen) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
+    let Some(input) = bytes(job, &mut pos, ilen as usize) else { push_str(&mut out, b"error: bad job\n"); return out };
+    let Some(cap) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
+    let Some(flags) = byte(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
+    let Some(start_fuel) = u64_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
+    let Some(count) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
+
+    let m = match module::decode(wasm) {
+        Ok(m) => m,
+        Err(code) => {
+            decode_error(&mut out, code);
+            return out;
+        }
+    };
+    let start = m.start;
+    let mut inst = match exec::instantiate(m, cap) {
+        Ok(inst) => inst,
+        Err(code) => {
+            push_str(&mut out, b"module: ");
+            trap(&mut out, code);
+            return out;
+        }
+    };
+    let mut copy = Vec::new();
+    let mut i = 0;
+    while i < input.len() {
+        copy.push(input[i]);
+        i += 1;
+    }
+    let mut h = Host { input: copy, out, echo: flags & 1 != 0 };
+    if let Some(f) = start {
+        if let Err(code) = exec::invoke(&mut inst, &mut h, f, &[], start_fuel) {
+            push_str(&mut h.out, b"module: ");
+            trap(&mut h.out, code);
+            let Host { input: _, out, echo: _ } = h;
+            return out;
+        }
+    }
+    push_str(&mut h.out, b"module: ok\n");
+    for _ in 0..count {
+        let Some(kind) = byte(job, &mut pos) else { break };
+        let ok = if kind == 1 {
+            invoke(job, &mut pos, &mut inst, &mut h)
+        } else if kind == 2 {
+            get(job, &mut pos, &inst, &mut h.out)
+        } else {
+            false
+        };
+        if !ok {
+            push_str(&mut h.out, b"error: bad job\n");
+            break;
+        }
+    }
+    let Host { input: _, out, echo: _ } = h;
+    out
+}

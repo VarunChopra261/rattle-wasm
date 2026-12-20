@@ -1,0 +1,42 @@
+// Copyright 2026 Varun Chopra
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writing text: byte strings and numbers in decimal.
+
+#[total]
+pub fn push_str(out: &mut Vec<u8>, s: &[u8]) {
+    let mut i = 0;
+    while i < s.len() {
+        out.push(s[i]);
+        i += 1;
+    }
+}
+
+/// v in decimal.
+#[total]
+pub fn push_dec(out: &mut Vec<u8>, v: u64) {
+    let mut digits = [0u8; 20];
+    let mut x = v;
+    for i in 0..20usize {
+        digits[19 - i] = b'0' + (x % 10) as u8;
+        x = x / 10;
+    }
+    let mut start = 0;
+    while start < 19 && digits[start] == b'0' {
+        start += 1;
+    }
+    while start < 20 {
+        out.push(digits[start]);
+        start += 1;
+    }
+}
+
+/// The bits of v as a signed number, in decimal.
+#[total]
+pub fn push_signed(out: &mut Vec<u8>, v: u64) {
+    let s = v.cast_signed();
+    if s < 0 {
+        out.push(b'-');
+    }
+    push_dec(out, s.unsigned_abs());
+}

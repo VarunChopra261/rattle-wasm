@@ -1,0 +1,589 @@
+// Copyright 2026 Varun Chopra
+// SPDX-License-Identifier: Apache-2.0
+
+//! A decoded module: what the binary format says, checked for what the interpreter relies on.
+//! Decoding is total and never panics, whatever the bytes. It doesn't validate types: the
+//! interpreter checks at run time whatever it needs, so an invalid module can't escape either.
+
+use crate::compile;
+use crate::host;
+use crate::reader::{byte, bytes, name, s32_leb, s64_leb, u32_leb};
+
+pub const I32: u8 = 0x7f;
+pub const I64: u8 = 0x7e;
+
+/// Why a module was refused.
+pub const MALFORMED: u8 = 1;
+pub const UNSUPPORTED: u8 = 2;
+pub const UNKNOWN_IMPORT: u8 = 3;
+pub const INVALID: u8 = 4;
+pub const TOO_LARGE: u8 = 5;
+
+/// The most locals a function may declare, the most items in a vector, and the largest table.
+pub const MAX_LOCALS: usize = 50_000;
+pub const MAX_TABLE: usize = 1 << 20;
+
+#[derive(Drop)]
+pub struct FuncType {
+    pub params: Vec<u8>,
+    pub results: Vec<u8>,
+}
+
+/// One instruction, decoded. `op` is the opcode byte (0xF0 is memory.copy, 0xF1 memory.fill), and the
+/// other fields are its immediates, as `compile` describes.
+#[derive(Clone, Copy)]
+pub struct Ins {
+    pub op: u8,
+    pub a: u32,
+    pub b: u32,
+    pub x: usize,
+    pub v: u64,
+}
+
+#[derive(Drop)]
+pub struct Func {
+    pub ty: usize,
+    pub locals: usize,
+    pub code: Vec<Ins>,
+    pub targets: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Import {
+    pub host: u8,
+    pub ty: usize,
+}
+
+#[derive(Drop)]
+pub struct Export {
+    pub name: Vec<u8>,
+    pub kind: u8,
+    pub index: usize,
+}
+
+/// A constant expression: a constant, or the value of an earlier global.
+#[derive(Clone, Copy)]
+pub struct Init {
+    pub global: bool,
+    pub value: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Global {
+    pub ty: u8,
+    pub mutable: bool,
+    pub init: Init,
+}
+
+#[derive(Drop)]
+pub struct Segment {
+    pub offset: Init,
+    pub items: Vec<u32>,
+}
+
+#[derive(Drop)]
+pub struct DataSegment {
+    pub active: bool,
+    pub offset: Init,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub min: u32,
+    pub max: u32,
+    pub has_max: bool,
+}
+
+#[derive(Drop)]
+pub struct Module {
+    pub types: Vec<FuncType>,
+    /// Imported functions, which come first in the index space of functions.
+    pub imports: Vec<Import>,
+    /// The type of each function that the module defines.
+    pub func_types: Vec<usize>,
+    pub funcs: Vec<Func>,
+    pub table: Option<Limits>,
+    pub memory: Option<Limits>,
+    /// Imported globals come first, with a constant as their value.
+    pub globals: Vec<Global>,
+    pub exports: Vec<Export>,
+    pub start: Option<usize>,
+    pub elems: Vec<Segment>,
+    pub datas: Vec<DataSegment>,
+}
+
+impl Module {
+    /// How many functions there are, imported and defined.
+    #[total]
+    pub fn func_count(&self) -> usize {
+        let a = self.imports.len();
+        let b = self.func_types.len();
+        if a < usize::MAX - b { a + b } else { usize::MAX }
+    }
+
+    /// The type of function f, imported or defined.
+    #[total]
+    pub fn type_of(&self, f: usize) -> Option<usize> {
+        if f < self.imports.len() {
+            Some(self.imports[f].ty)
+        } else {
+            let k = f - self.imports.len();
+            if k < self.func_types.len() { Some(self.func_types[k]) } else { None }
+        }
+    }
+}
+
+#[total]
+pub fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn value_type(t: u8) -> Result<u8, u8> {
+    if t == I32 || t == I64 {
+        Ok(t)
+    } else if t == 0x7d || t == 0x7c || t == 0x7b || t == 0x70 || t == 0x6f {
+        Err(UNSUPPORTED)
+    } else {
+        Err(MALFORMED)
+    }
+}
+
+/// A count of items, each at least one byte, so no more than what is left.
+#[total]
+fn count(s: &[u8], pos: &mut usize) -> Result<usize, u8> {
+    let Some(n) = u32_leb(s, pos) else { return Err(MALFORMED) };
+    let n = n as usize;
+    if *pos > s.len() || n > s.len() - *pos {
+        return Err(MALFORMED);
+    }
+    Ok(n)
+}
+
+#[total]
+fn value_types(s: &[u8], pos: &mut usize) -> Result<Vec<u8>, u8> {
+    let n = count(s, pos)?;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let Some(t) = byte(s, pos) else { return Err(MALFORMED) };
+        out.push(value_type(t)?);
+    }
+    Ok(out)
+}
+
+#[total]
+fn limits(s: &[u8], pos: &mut usize) -> Result<Limits, u8> {
+    let Some(flag) = byte(s, pos) else { return Err(MALFORMED) };
+    let Some(min) = u32_leb(s, pos) else { return Err(MALFORMED) };
+    if flag == 0 {
+        Ok(Limits { min, max: 0, has_max: false })
+    } else if flag == 1 {
+        let Some(max) = u32_leb(s, pos) else { return Err(MALFORMED) };
+        if max < min {
+            return Err(INVALID);
+        }
+        Ok(Limits { min, max, has_max: true })
+    } else {
+        Err(UNSUPPORTED)
+    }
+}
+
+#[total]
+fn memory_limits(l: Limits) -> Result<Limits, u8> {
+    if l.min > 65536 || (l.has_max && l.max > 65536) {
+        return Err(INVALID);
+    }
+    Ok(l)
+}
+
+/// A constant expression of type t, which may read only globals before `known`.
+#[total]
+fn init(s: &[u8], pos: &mut usize, t: u8, known: usize, globals: &[Global]) -> Result<Init, u8> {
+    let Some(op) = byte(s, pos) else { return Err(MALFORMED) };
+    let it = if op == 0x41 {
+        if t != I32 { return Err(INVALID) }
+        let Some(v) = s32_leb(s, pos) else { return Err(MALFORMED) };
+        Init { global: false, value: v as u64 }
+    } else if op == 0x42 {
+        if t != I64 { return Err(INVALID) }
+        let Some(v) = s64_leb(s, pos) else { return Err(MALFORMED) };
+        Init { global: false, value: v }
+    } else if op == 0x23 {
+        let Some(g) = u32_leb(s, pos) else { return Err(MALFORMED) };
+        let g = g as usize;
+        if g >= known || g >= globals.len() {
+            return Err(INVALID);
+        }
+        let gl = globals[g];
+        if gl.ty != t || gl.mutable {
+            return Err(INVALID);
+        }
+        Init { global: true, value: g as u64 }
+    } else if op == 0x43 || op == 0x44 {
+        return Err(UNSUPPORTED);
+    } else {
+        return Err(INVALID);
+    };
+    let Some(end) = byte(s, pos) else { return Err(MALFORMED) };
+    if end != 0x0b {
+        return Err(INVALID);
+    }
+    Ok(it)
+}
+
+/// Section 1.
+#[total]
+fn type_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+    let mut pos = 0;
+    let n = count(s, &mut pos)?;
+    for _ in 0..n {
+        let Some(form) = byte(s, &mut pos) else { return Err(MALFORMED) };
+        if form != 0x60 {
+            return Err(MALFORMED);
+        }
+        let params = value_types(s, &mut pos)?;
+        let results = value_types(s, &mut pos)?;
+        m.types.push(FuncType { params, results });
+    }
+    if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
+}
+
+/// Section 2. Imports are resolved here, against what the host offers.
+#[total]
+fn import_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+    let mut pos = 0;
+    let n = count(s, &mut pos)?;
+    for _ in 0..n {
+        let Some(module) = name(s, &mut pos) else { return Err(MALFORMED) };
+        let Some(field) = name(s, &mut pos) else { return Err(MALFORMED) };
+        let Some(kind) = byte(s, &mut pos) else { return Err(MALFORMED) };
+        if kind == 0 {
+            let Some(t) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
+            let t = t as usize;
+            if t >= m.types.len() {
+                return Err(INVALID);
+            }
+            let id = host::find(module, field);
+            if id == 0 || !host::fits(id, &m.types[t]) {
+                return Err(UNKNOWN_IMPORT);
+            }
+            if !m.func_types.is_empty() {
+                return Err(MALFORMED);
+            }
+            m.imports.push(Import { host: id, ty: t });
+        } else if kind == 1 {
+            let Some(rt) = byte(s, &mut pos) else { return Err(MALFORMED) };
+            if rt != 0x70 {
+                return Err(UNSUPPORTED);
+            }
+            let _ = limits(s, &mut pos)?;
+            if !same(module, b"spectest") || !same(field, b"table") || m.table.is_some() {
+                return Err(UNKNOWN_IMPORT);
+            }
+            m.table = Some(Limits { min: 10, max: 20, has_max: true });
+        } else if kind == 2 {
+            let _ = limits(s, &mut pos)?;
+            if !same(module, b"spectest") || !same(field, b"memory") || m.memory.is_some() {
+                return Err(UNKNOWN_IMPORT);
+            }
+            m.memory = Some(Limits { min: 1, max: 2, has_max: true });
+        } else if kind == 3 {
+            let Some(t) = byte(s, &mut pos) else { return Err(MALFORMED) };
+            let t = value_type(t)?;
+            let Some(mutable) = byte(s, &mut pos) else { return Err(MALFORMED) };
+            if mutable != 0 || !same(module, b"spectest") {
+                return Err(UNKNOWN_IMPORT);
+            }
+            let ok = (t == I32 && same(field, b"global_i32")) || (t == I64 && same(field, b"global_i64"));
+            if !ok {
+                return Err(UNKNOWN_IMPORT);
+            }
+            m.globals.push(Global { ty: t, mutable: false, init: Init { global: false, value: 666 } });
+        } else {
+            return Err(MALFORMED);
+        }
+    }
+    if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
+}
+
+/// Section 3.
+#[total]
+fn function_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+    let mut pos = 0;
+    let n = count(s, &mut pos)?;
+    for _ in 0..n {
+        let Some(t) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
+        let t = t as usize;
+        if t >= m.types.len() {
+            return Err(INVALID);
+        }
+        m.func_types.push(t);
+    }
+    if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
+}
+
+/// Section 4.
+#[total]
+fn table_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+    let mut pos = 0;
+    let n = count(s, &mut pos)?;
+    for _ in 0..n {
+        let Some(rt) = byte(s, &mut pos) else { return Err(MALFORMED) };
+        if rt != 0x70 {
+            return Err(UNSUPPORTED);
+        }
+        let l = limits(s, &mut pos)?;
+        if m.table.is_some() {
+            return Err(UNSUPPORTED);
+        }
+        if l.min as usize > MAX_TABLE {
+            return Err(TOO_LARGE);
+        }
+        m.table = Some(l);
+    }
+    if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
+}
+
+/// Section 5.
+#[total]
+fn memory_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+    let mut pos = 0;
+    let n = count(s, &mut pos)?;
+    for _ in 0..n {
+        let l = memory_limits(limits(s, &mut pos)?)?;
+        if m.memory.is_some() {
+            return Err(UNSUPPORTED);
+        }
+        m.memory = Some(l);
+    }
+    if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
+}
+
+/// Section 6.
+#[total]
+fn global_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+    let mut pos = 0;
+    let n = count(s, &mut pos)?;
+    for _ in 0..n {
+        let Some(t) = byte(s, &mut pos) else { return Err(MALFORMED) };
+        let t = value_type(t)?;
+        let Some(mutable) = byte(s, &mut pos) else { return Err(MALFORMED) };
+        if mutable > 1 {
+            return Err(MALFORMED);
+        }
+        let known = m.globals.len();
+        let it = init(s, &mut pos, t, known, &m.globals)?;
+        m.globals.push(Global { ty: t, mutable: mutable == 1, init: it });
+    }
+    if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
+}
+
+/// Section 7.
+#[total]
+fn export_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+    let mut pos = 0;
+    let n = count(s, &mut pos)?;
+    for _ in 0..n {
+        let Some(nm) = name(s, &mut pos) else { return Err(MALFORMED) };
+        let Some(kind) = byte(s, &mut pos) else { return Err(MALFORMED) };
+        let Some(index) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
+        if kind > 3 {
+            return Err(MALFORMED);
+        }
+        let mut copy = Vec::new();
+        let mut i = 0;
+        while i < nm.len() {
+            copy.push(nm[i]);
+            i += 1;
+        }
+        m.exports.push(Export { name: copy, kind, index: index as usize });
+    }
+    if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
+}
+
+/// Section 9. Only the form with an offset into table 0 and a list of functions.
+#[total]
+fn element_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+    let mut pos = 0;
+    let n = count(s, &mut pos)?;
+    for _ in 0..n {
+        let Some(flags) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
+        if flags != 0 {
+            return Err(UNSUPPORTED);
+        }
+        let known = m.globals.len();
+        let offset = init(s, &mut pos, I32, known, &m.globals)?;
+        let k = count(s, &mut pos)?;
+        let mut items = Vec::new();
+        for _ in 0..k {
+            let Some(f) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
+            if f as usize >= m.func_count() {
+                return Err(INVALID);
+            }
+            items.push(f);
+        }
+        m.elems.push(Segment { offset, items });
+    }
+    if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
+}
+
+/// Section 10.
+#[total]
+fn code_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+    let mut pos = 0;
+    let n = count(s, &mut pos)?;
+    if n != m.func_types.len() {
+        return Err(MALFORMED);
+    }
+    for k in 0..n {
+        let Some(size) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
+        let Some(body) = bytes(s, &mut pos, size as usize) else { return Err(MALFORMED) };
+        let f = compile::function(body, m, k)?;
+        m.funcs.push(f);
+    }
+    if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
+}
+
+/// Section 11.
+#[total]
+fn data_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+    let mut pos = 0;
+    let n = count(s, &mut pos)?;
+    for _ in 0..n {
+        let Some(flags) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
+        let mut active = true;
+        let mut offset = Init { global: false, value: 0 };
+        if flags == 0 || flags == 2 {
+            if flags == 2 {
+                let Some(index) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
+                if index != 0 {
+                    return Err(INVALID);
+                }
+            }
+            if m.memory.is_none() {
+                return Err(INVALID);
+            }
+            let known = m.globals.len();
+            offset = init(s, &mut pos, I32, known, &m.globals)?;
+        } else if flags == 1 {
+            active = false;
+        } else {
+            return Err(MALFORMED);
+        }
+        let Some(size) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
+        let Some(data) = bytes(s, &mut pos, size as usize) else { return Err(MALFORMED) };
+        let mut copy = Vec::new();
+        let mut i = 0;
+        while i < data.len() {
+            copy.push(data[i]);
+            i += 1;
+        }
+        m.datas.push(DataSegment { active, offset, bytes: copy });
+    }
+    if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
+}
+
+/// The order in which sections must come. Custom sections (0) may come anywhere.
+#[total]
+fn rank(id: u8) -> u8 {
+    if id == 12 { 10 } else if id >= 10 { id + 1 } else { id }
+}
+
+/// Decodes a module from its binary form.
+#[total]
+pub fn decode(b: &[u8]) -> Result<Module, u8> {
+    let mut m = Module {
+        types: Vec::new(),
+        imports: Vec::new(),
+        func_types: Vec::new(),
+        funcs: Vec::new(),
+        table: None,
+        memory: None,
+        globals: Vec::new(),
+        exports: Vec::new(),
+        start: None,
+        elems: Vec::new(),
+        datas: Vec::new(),
+    };
+    if b.len() < 8 || b[0] != 0 || b[1] != 0x61 || b[2] != 0x73 || b[3] != 0x6d {
+        return Err(MALFORMED);
+    }
+    if b[4] != 1 || b[5] != 0 || b[6] != 0 || b[7] != 0 {
+        return Err(MALFORMED);
+    }
+    let mut pos: usize = 8;
+    let mut last: u8 = 0;
+    let mut saw_code = false;
+    while pos < b.len() {
+        let Some(id) = byte(b, &mut pos) else { return Err(MALFORMED) };
+        let Some(size) = u32_leb(b, &mut pos) else { return Err(MALFORMED) };
+        let Some(s) = bytes(b, &mut pos, size as usize) else { return Err(MALFORMED) };
+        if id > 12 {
+            return Err(MALFORMED);
+        }
+        if id != 0 {
+            let r = rank(id);
+            if r <= last {
+                return Err(MALFORMED);
+            }
+            last = r;
+        }
+        if id == 0 {
+            let mut p = 0;
+            if name(s, &mut p).is_none() {
+                return Err(MALFORMED);
+            }
+        } else if id == 1 {
+            type_section(s, &mut m)?;
+        } else if id == 2 {
+            import_section(s, &mut m)?;
+        } else if id == 3 {
+            function_section(s, &mut m)?;
+        } else if id == 4 {
+            table_section(s, &mut m)?;
+        } else if id == 5 {
+            memory_section(s, &mut m)?;
+        } else if id == 6 {
+            global_section(s, &mut m)?;
+        } else if id == 7 {
+            export_section(s, &mut m)?;
+        } else if id == 8 {
+            let mut p = 0;
+            let Some(f) = u32_leb(s, &mut p) else { return Err(MALFORMED) };
+            if p != s.len() {
+                return Err(MALFORMED);
+            }
+            if f as usize >= m.func_count() {
+                return Err(INVALID);
+            }
+            m.start = Some(f as usize);
+        } else if id == 9 {
+            element_section(s, &mut m)?;
+        } else if id == 10 {
+            code_section(s, &mut m)?;
+            saw_code = true;
+        } else if id == 11 {
+            data_section(s, &mut m)?;
+        } else {
+            let mut p = 0;
+            if u32_leb(s, &mut p).is_none() || p != s.len() {
+                return Err(MALFORMED);
+            }
+        }
+    }
+    if !saw_code && !m.func_types.is_empty() {
+        return Err(MALFORMED);
+    }
+    Ok(m)
+}

@@ -1,0 +1,157 @@
+// Copyright 2026 Varun Chopra
+// SPDX-License-Identifier: Apache-2.0
+
+//! A plugin's linear memory, and the heart of the sandbox. `Memory` is the only holder of a plugin's
+//! bytes: its field is private, so the interpreter and the host functions can reach them only through
+//! the methods below, and each method's contract says exactly which bytes it reads or changes.
+//!
+//! Addresses are worked out in ℕ in the contracts, as `addr + offset`, so a sum that would wrap
+//! around 2^32 or 2^64 in machine arithmetic can't land inside the memory: it is simply out of range.
+//! An access that doesn't fit whole changes nothing.
+
+use core::marker::Model;
+
+ghost { from native.List use length, take, drop };
+ghost { from std.Logic use ◌⊎◌ };
+
+pub const PAGE: usize = 65536;
+pub const MAX_PAGES: usize = 65536;
+
+#[derive(Drop)]
+pub struct Memory {
+    bytes: Vec<u8>,
+    pages: usize,
+    max: usize,
+    ghost sized: { (length bytes ≡ pages * 65536) × (pages ≤ max) × (max ≤ 65536) },
+}
+
+impl Model for Memory {
+    ghost Value = { List ℕ };
+    ghost Memory = { λ bytes pages max. bytes };
+}
+
+impl Memory {
+    #[total]
+    pub fn new(min: u32, max: u32) -> Option<Memory>
+        ensures { elim result [ Some m ↦ length m ≡ min * 65536 | None ↦ ⊤ ] }
+    {
+        let min = min as usize;
+        let max = max as usize;
+        if min > max || max > MAX_PAGES {
+            return None;
+        }
+        Some(Memory { bytes: Vec::zeroed(min * PAGE), pages: min, max })
+    }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.bytes.len()
+    }
+
+    /// The bytes at addr + offset, if all n of them are inside the memory.
+    #[total]
+    pub fn read(&self, addr: u32, offset: u32, n: usize) -> Option<&[u8]>
+        ensures inside { (s : _) → result ≡ Some s → (addr + offset + n ≤ length self.now) × (s.now ≡ drop (addr + offset) (take (addr + offset + n) self.now)) }
+        ensures outside { result ≡ None → length self.now < addr + offset + n }
+    {
+        let start = addr as usize + offset as usize;
+        if n > self.bytes.len() || start > self.bytes.len() - n {
+            return None;
+        }
+        Some(&self.bytes[start..start + n])
+    }
+
+    /// Writes data at addr + offset if all of it fits, and otherwise changes nothing.
+    #[total]
+    pub fn write(&mut self, addr: u32, offset: u32, data: &[u8]) -> bool
+        ensures inside {
+            result ≡ true → (addr + offset + length data.now ≤ length self.old)
+            × (self.new ≡ take (addr + offset) self.old ++ data.now ++ drop (addr + offset + length data.now) self.old)
+        }
+        ensures outside { result ≡ false → (length self.old < addr + offset + length data.now) × (self.new ≡ self.old) }
+    {
+        let start = addr as usize + offset as usize;
+        let n = data.len();
+        if n > self.bytes.len() || start > self.bytes.len() - n {
+            return false;
+        }
+        self.bytes[start..start + n].copy_from_slice(data);
+        true
+    }
+
+    /// Sets n bytes at d to `value`, if all of them are inside the memory, and otherwise changes nothing.
+    #[total]
+    pub fn fill(&mut self, d: u32, value: u8, n: u32) -> bool
+        ensures inside {
+            result ≡ true → (d + n ≤ length self.old)
+            × (length self.new ≡ length self.old)
+            × (take d self.new ≡ take d self.old)
+            × (drop (d + n) self.new ≡ drop (d + n) self.old)
+        }
+        ensures outside { result ≡ false → (length self.old < d + n) × (self.new ≡ self.old) }
+    {
+        let start = d as usize;
+        let n = n as usize;
+        if n > self.bytes.len() || start > self.bytes.len() - n {
+            return false;
+        }
+        self.bytes[start..start + n].fill(value);
+        true
+    }
+
+    /// Copies n bytes from s to d, which may overlap, if both ranges are inside the memory, and
+    /// otherwise changes nothing.
+    #[total]
+    pub fn copy(&mut self, d: u32, s: u32, n: u32) -> bool
+        ensures inside {
+            result ≡ true → (d + n ≤ length self.old) × (s + n ≤ length self.old)
+            × (self.new ≡ take d self.old ++ (take n (drop s self.old) ++ drop (d + n) self.old))
+        }
+        ensures outside {
+            result ≡ false → ((length self.old < d + n) ⊎ (length self.old < s + n)) × (self.new ≡ self.old)
+        }
+    {
+        let d = d as usize;
+        let s = s as usize;
+        let n = n as usize;
+        let len = self.bytes.len();
+        if n > len || d > len - n || s > len - n {
+            return false;
+        }
+        self.bytes.copy_within(s..s + n, d);
+        true
+    }
+
+    /// The size in pages of 64 KiB.
+    #[total]
+    pub fn pages(&self) -> usize
+        ensures { result * 65536 ≡ length self.now }
+    {
+        let _n = self.pages;
+        self.pages
+    }
+
+    /// Adds `delta` pages of zeros, if the memory stays within its maximum, and gives the old size in
+    /// pages. Otherwise it changes nothing.
+    #[total]
+    pub fn grow(&mut self, delta: u32) -> Option<usize>
+        ensures grown {
+            (old : ℕ) → result ≡ Some old → (old * 65536 ≡ length self.old)
+            × (length self.new ≡ length self.old + delta * 65536)
+            × (length self.new ≤ 65536 * 65536)
+            × (take (length self.old) self.new ≡ self.old)
+        }
+        ensures kept { result ≡ None → self.new ≡ self.old }
+    {
+        let old = self.pages;
+        let delta = delta as usize;
+        if delta > self.max - old {
+            return None;
+        }
+        self.bytes.extend_zeroed(delta * PAGE);
+        self.pages = old + delta;
+        Some(old)
+    }
+}

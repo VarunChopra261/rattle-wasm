@@ -1,0 +1,126 @@
+// Copyright 2026 Varun Chopra
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reading a module's bytes from the front: single bytes, LEB128 numbers and byte strings.
+//! Each function either moves `pos` past what it read, or returns `None`.
+
+ghost { from native.List use length };
+
+#[total]
+pub fn byte(b: &[u8], pos: &mut usize) -> Option<u8>
+    ensures moves { (v : ℕ) → result ≡ Some v → pos.old < pos.new }
+    ensures stays { pos.old ≤ pos.new }
+    ensures inside { pos.old ≤ length b.now → pos.new ≤ length b.now }
+{
+    if *pos < b.len() {
+        let v = b[*pos];
+        *pos += 1;
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// An unsigned LEB128 number of at most 32 bits.
+#[total]
+pub fn u32_leb(b: &[u8], pos: &mut usize) -> Option<u32>
+    ensures moves { (v : ℕ) → result ≡ Some v → pos.old < pos.new }
+    ensures stays { pos.old ≤ pos.new }
+    ensures inside { pos.old ≤ length b.now → pos.new ≤ length b.now }
+{
+    let mut value: u64 = 0;
+    for i in 0..5u32 {
+        let Some(x) = byte(b, pos) else { return None };
+        value = value | (((x & 0x7f) as u64) << (7 * i));
+        if x & 0x80 == 0 {
+            if value > 0xffff_ffff {
+                return None;
+            }
+            return Some(value as u32);
+        }
+    }
+    None
+}
+
+/// A signed LEB128 number of at most `bits` bits (32 or 64), as the bits of a u64 (sign-extended to 64).
+#[total]
+fn s_leb(b: &[u8], pos: &mut usize, bits: u32) -> Option<u64>
+    ensures moves { (v : ℕ) → result ≡ Some v → pos.old < pos.new }
+    ensures stays { pos.old ≤ pos.new }
+    ensures inside { pos.old ≤ length b.now → pos.new ≤ length b.now }
+{
+    let most: u32 = if bits == 32 { 5 } else { 10 };
+    let mut value: u64 = 0;
+    for i in 0..10u32 {
+        if i >= most {
+            return None;
+        }
+        let Some(x) = byte(b, pos) else { return None };
+        let shift = 7 * i;
+        value = value | (((x & 0x7f) as u64) << shift);
+        if x & 0x80 == 0 {
+            let used = shift + 7;
+            if used < 64 && x & 0x40 != 0 {
+                value = value | (u64::MAX << used);
+            }
+            if bits == 32 {
+                // The number must fit in 32 bits: bits 31 to 63 all equal.
+                let top = value >> 31;
+                if top != 0 && top != 0x1_ffff_ffff {
+                    return None;
+                }
+            } else if i == 9 && x != 0 && x != 0x7f {
+                return None;
+            }
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// A signed 32-bit LEB128 number, as its two's complement bits.
+#[total]
+pub fn s32_leb(b: &[u8], pos: &mut usize) -> Option<u32>
+    ensures moves { (v : ℕ) → result ≡ Some v → pos.old < pos.new }
+    ensures stays { pos.old ≤ pos.new }
+    ensures inside { pos.old ≤ length b.now → pos.new ≤ length b.now }
+{
+    let Some(v) = s_leb(b, pos, 32) else { return None };
+    Some((v & 0xffff_ffff) as u32)
+}
+
+/// A signed 64-bit LEB128 number, as its two's complement bits.
+#[total]
+pub fn s64_leb(b: &[u8], pos: &mut usize) -> Option<u64>
+    ensures moves { (v : ℕ) → result ≡ Some v → pos.old < pos.new }
+    ensures stays { pos.old ≤ pos.new }
+    ensures inside { pos.old ≤ length b.now → pos.new ≤ length b.now }
+{
+    s_leb(b, pos, 64)
+}
+
+/// The next n bytes.
+#[total]
+pub fn bytes<'a>(b: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [u8]>
+    ensures stays { pos.old ≤ pos.new }
+    ensures inside { pos.old ≤ length b.now → pos.new ≤ length b.now }
+{
+    if *pos <= b.len() && n <= b.len() - *pos {
+        let start = *pos;
+        *pos = start + n;
+        Some(&b[start..start + n])
+    } else {
+        None
+    }
+}
+
+/// A byte string with its length in front, as names are.
+#[total]
+pub fn name<'a>(b: &'a [u8], pos: &mut usize) -> Option<&'a [u8]>
+    ensures moves { (v : _) → result ≡ Some v → pos.old < pos.new }
+    ensures stays { pos.old ≤ pos.new }
+    ensures inside { pos.old ≤ length b.now → pos.new ≤ length b.now }
+{
+    let Some(n) = u32_leb(b, pos) else { return None };
+    bytes(b, pos, n as usize)
+}

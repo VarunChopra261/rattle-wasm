@@ -1,0 +1,704 @@
+// Copyright 2026 Varun Chopra
+// SPDX-License-Identifier: Apache-2.0
+
+//! The interpreter. It runs a plugin's code on explicit stacks (never recursing on the host's own
+//! stack), checks at run time everything that a valid module would guarantee, and stops after `fuel`
+//! instructions. Every function here is `#[total]`: Rattle proves that each call ends and never panics.
+//! A plugin's memory is reached only through `Memory`'s methods.
+
+use crate::compile::is_numeric;
+use crate::host;
+use crate::host::Host;
+use crate::memory::Memory;
+use crate::module::{Ins, Module};
+
+/// How many values, calls and open blocks a run may hold at once.
+pub const MAX_STACK: usize = 1 << 20;
+pub const MAX_FRAMES: usize = 20_000;
+pub const MAX_LABELS: usize = 1 << 20;
+
+/// Why a run stopped early.
+pub const UNREACHABLE: u8 = 1;
+pub const DIVIDE_BY_ZERO: u8 = 2;
+pub const OVERFLOW: u8 = 3;
+pub const OUT_OF_BOUNDS: u8 = 4;
+pub const UNDEFINED_ELEMENT: u8 = 5;
+pub const UNINITIALIZED: u8 = 6;
+pub const SIGNATURE: u8 = 7;
+pub const CALL_STACK: u8 = 8;
+pub const VALUE_STACK: u8 = 9;
+pub const INVALID_CODE: u8 = 10;
+pub const FUEL: u8 = 11;
+pub const TABLE_BOUNDS: u8 = 12;
+pub const OUTPUT_LIMIT: u8 = 13;
+
+/// An empty slot of the table.
+pub const NULL: usize = usize::MAX;
+
+#[derive(Drop)]
+pub struct Instance {
+    pub module: Module,
+    pub memory: Memory,
+    pub globals: Vec<u64>,
+    pub table: Vec<usize>,
+}
+
+/// A caller's place, kept while it waits.
+#[derive(Clone, Copy)]
+struct Frame {
+    fi: usize,
+    pc: usize,
+    locals: usize,
+    nlocals: usize,
+    labels: usize,
+}
+
+/// An open block: where a branch to it goes, the stack's height under it, and how many values a
+/// branch carries.
+#[derive(Clone, Copy)]
+struct Label {
+    cont: usize,
+    height: usize,
+    arity: usize,
+}
+
+#[derive(Drop)]
+struct Machine {
+    stack: Vec<u64>,
+    frames: Vec<Frame>,
+    labels: Vec<Label>,
+    /// The function that runs (an index of the module's own functions), and the next instruction.
+    fi: usize,
+    pc: usize,
+    /// Where the function's locals start on the stack, and how many it has.
+    locals: usize,
+    nlocals: usize,
+    /// The first of its labels.
+    label_base: usize,
+}
+
+#[total]
+fn lo(v: u64) -> u32 {
+    (v & 0xffff_ffff) as u32
+}
+
+#[total]
+fn flag(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+#[total]
+fn push(stack: &mut Vec<u64>, v: u64) -> Result<(), u8> {
+    if stack.len() >= MAX_STACK {
+        return Err(VALUE_STACK);
+    }
+    stack.push(v);
+    Ok(())
+}
+
+#[total]
+fn pop(stack: &mut Vec<u64>) -> Result<u64, u8> {
+    match stack.pop() {
+        Some(v) => Ok(v),
+        None => Err(INVALID_CODE),
+    }
+}
+
+#[total]
+fn unary(op: u8, x: u64) -> Result<u64, u8> {
+    let r = if op == 0x45 { flag(lo(x) == 0) }
+    else if op == 0x50 { flag(x == 0) }
+    else if op == 0x67 { lo(x).leading_zeros() as u64 }
+    else if op == 0x68 { lo(x).trailing_zeros() as u64 }
+    else if op == 0x69 { lo(x).count_ones() as u64 }
+    else if op == 0x79 { x.leading_zeros() as u64 }
+    else if op == 0x7a { x.trailing_zeros() as u64 }
+    else if op == 0x7b { x.count_ones() as u64 }
+    else if op == 0xa7 { lo(x) as u64 }
+    else if op == 0xac { (lo(x).cast_signed() as i64).cast_unsigned() }
+    else if op == 0xad { lo(x) as u64 }
+    else if op == 0xc0 { ((((x & 0xff) as u8).cast_signed() as i32).cast_unsigned()) as u64 }
+    else if op == 0xc1 { ((((x & 0xffff) as u16).cast_signed() as i32).cast_unsigned()) as u64 }
+    else if op == 0xc2 { (((x & 0xff) as u8).cast_signed() as i64).cast_unsigned() }
+    else if op == 0xc3 { (((x & 0xffff) as u16).cast_signed() as i64).cast_unsigned() }
+    else if op == 0xc4 { (lo(x).cast_signed() as i64).cast_unsigned() }
+    else { return Err(INVALID_CODE) };
+    Ok(r)
+}
+
+#[total]
+fn binary32(op: u8, a: u32, b: u32) -> Result<u32, u8> {
+    let sa = a.cast_signed();
+    let sb = b.cast_signed();
+    let r = if op == 0x46 { flag(a == b) as u32 }
+    else if op == 0x47 { flag(a != b) as u32 }
+    else if op == 0x48 { flag(sa < sb) as u32 }
+    else if op == 0x49 { flag(a < b) as u32 }
+    else if op == 0x4a { flag(sa > sb) as u32 }
+    else if op == 0x4b { flag(a > b) as u32 }
+    else if op == 0x4c { flag(sa <= sb) as u32 }
+    else if op == 0x4d { flag(a <= b) as u32 }
+    else if op == 0x4e { flag(sa >= sb) as u32 }
+    else if op == 0x4f { flag(a >= b) as u32 }
+    else if op == 0x6a { a.wrapping_add(b) }
+    else if op == 0x6b { a.wrapping_sub(b) }
+    else if op == 0x6c { a.wrapping_mul(b) }
+    else if op == 0x6d {
+        if b == 0 { return Err(DIVIDE_BY_ZERO) }
+        match sa.checked_div(sb) { Some(q) => q.cast_unsigned(), None => return Err(OVERFLOW) }
+    }
+    else if op == 0x6e {
+        match a.checked_div(b) { Some(q) => q, None => return Err(DIVIDE_BY_ZERO) }
+    }
+    else if op == 0x6f {
+        if b == 0 { return Err(DIVIDE_BY_ZERO) }
+        match sa.checked_rem(sb) { Some(q) => q.cast_unsigned(), None => 0 }
+    }
+    else if op == 0x70 {
+        match a.checked_rem(b) { Some(q) => q, None => return Err(DIVIDE_BY_ZERO) }
+    }
+    else if op == 0x71 { a & b }
+    else if op == 0x72 { a | b }
+    else if op == 0x73 { a ^ b }
+    else if op == 0x74 { a.wrapping_shl(b) }
+    else if op == 0x75 { sa.wrapping_shr(b).cast_unsigned() }
+    else if op == 0x76 { a.wrapping_shr(b) }
+    else if op == 0x77 { a.rotate_left(b % 32) }
+    else if op == 0x78 { a.rotate_right(b % 32) }
+    else { return Err(INVALID_CODE) };
+    Ok(r)
+}
+
+#[total]
+fn binary64(op: u8, a: u64, b: u64) -> Result<u64, u8> {
+    let sa = a.cast_signed();
+    let sb = b.cast_signed();
+    let k = (b % 64) as u32;
+    let r = if op == 0x51 { flag(a == b) }
+    else if op == 0x52 { flag(a != b) }
+    else if op == 0x53 { flag(sa < sb) }
+    else if op == 0x54 { flag(a < b) }
+    else if op == 0x55 { flag(sa > sb) }
+    else if op == 0x56 { flag(a > b) }
+    else if op == 0x57 { flag(sa <= sb) }
+    else if op == 0x58 { flag(a <= b) }
+    else if op == 0x59 { flag(sa >= sb) }
+    else if op == 0x5a { flag(a >= b) }
+    else if op == 0x7c { a.wrapping_add(b) }
+    else if op == 0x7d { a.wrapping_sub(b) }
+    else if op == 0x7e { a.wrapping_mul(b) }
+    else if op == 0x7f {
+        if b == 0 { return Err(DIVIDE_BY_ZERO) }
+        match sa.checked_div(sb) { Some(q) => q.cast_unsigned(), None => return Err(OVERFLOW) }
+    }
+    else if op == 0x80 {
+        match a.checked_div(b) { Some(q) => q, None => return Err(DIVIDE_BY_ZERO) }
+    }
+    else if op == 0x81 {
+        if b == 0 { return Err(DIVIDE_BY_ZERO) }
+        match sa.checked_rem(sb) { Some(q) => q.cast_unsigned(), None => 0 }
+    }
+    else if op == 0x82 {
+        match a.checked_rem(b) { Some(q) => q, None => return Err(DIVIDE_BY_ZERO) }
+    }
+    else if op == 0x83 { a & b }
+    else if op == 0x84 { a | b }
+    else if op == 0x85 { a ^ b }
+    else if op == 0x86 { a.wrapping_shl(k) }
+    else if op == 0x87 { sa.wrapping_shr(k).cast_unsigned() }
+    else if op == 0x88 { a.wrapping_shr(k) }
+    else if op == 0x89 { a.rotate_left(k) }
+    else if op == 0x8a { a.rotate_right(k) }
+    else { return Err(INVALID_CODE) };
+    Ok(r)
+}
+
+/// An integer instruction without immediates.
+#[total]
+fn numeric(stack: &mut Vec<u64>, op: u8) -> Result<(), u8> {
+    let one = op == 0x45 || op == 0x50 || (op >= 0x67 && op <= 0x69) || (op >= 0x79 && op <= 0x7b)
+        || op == 0xa7 || op == 0xac || op == 0xad || (op >= 0xc0 && op <= 0xc4);
+    if one {
+        let x = pop(stack)?;
+        let r = unary(op, x)?;
+        return push(stack, r);
+    }
+    let b = pop(stack)?;
+    let a = pop(stack)?;
+    let r = if (op >= 0x46 && op <= 0x4f) || (op >= 0x6a && op <= 0x78) {
+        binary32(op, lo(a), lo(b))? as u64
+    } else {
+        binary64(op, a, b)?
+    };
+    push(stack, r)
+}
+
+/// How many bytes a load or store moves.
+#[total]
+fn width(op: u8) -> usize {
+    if op == 0x29 || op == 0x37 { 8 }
+    else if op == 0x28 || op == 0x34 || op == 0x35 || op == 0x36 || op == 0x3e { 4 }
+    else if op == 0x2e || op == 0x2f || op == 0x32 || op == 0x33 || op == 0x3b || op == 0x3d { 2 }
+    else { 1 }
+}
+
+/// A load: the bytes come from `Memory::read`, which gives only bytes inside the memory.
+#[total]
+fn load(mem: &Memory, op: u8, offset: u32, addr: u32) -> Result<u64, u8> {
+    let n = width(op);
+    let Some(bytes) = mem.read(addr, offset, n) else { return Err(OUT_OF_BOUNDS) };
+    let mut v: u64 = 0;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        v = (v << 8) | (bytes[i] as u64);
+    }
+    let r = if op == 0x2c { ((((v & 0xff) as u8).cast_signed() as i32).cast_unsigned()) as u64 }
+    else if op == 0x2e { ((((v & 0xffff) as u16).cast_signed() as i32).cast_unsigned()) as u64 }
+    else if op == 0x30 { (((v & 0xff) as u8).cast_signed() as i64).cast_unsigned() }
+    else if op == 0x32 { (((v & 0xffff) as u16).cast_signed() as i64).cast_unsigned() }
+    else if op == 0x34 { (lo(v).cast_signed() as i64).cast_unsigned() }
+    else { v };
+    Ok(r)
+}
+
+/// A store: the bytes go through `Memory::write`, which changes only bytes inside the memory.
+#[total]
+fn store(mem: &mut Memory, op: u8, offset: u32, addr: u32, value: u64) -> Result<(), u8> {
+    let bytes = value.to_le_bytes();
+    let n = width(op);
+    if mem.write(addr, offset, &bytes[..n]) { Ok(()) } else { Err(OUT_OF_BOUNDS) }
+}
+
+/// Instructions on memory as a whole.
+#[total]
+fn memory_op(stack: &mut Vec<u64>, mem: &mut Memory, op: u8) -> Result<(), u8> {
+    if op == 0x3f {
+        return push(stack, mem.pages() as u64);
+    }
+    if op == 0x40 {
+        let delta = lo(pop(stack)?);
+        let r = match mem.grow(delta) {
+            Some(old) => old as u64,
+            None => 0xffff_ffff,
+        };
+        return push(stack, r);
+    }
+    let n = lo(pop(stack)?);
+    let src = lo(pop(stack)?);
+    let d = lo(pop(stack)?);
+    let ok = if op == 0xF0 { mem.copy(d, src, n) } else { mem.fill(d, (src & 0xff) as u8, n) };
+    if ok { Ok(()) } else { Err(OUT_OF_BOUNDS) }
+}
+
+/// Moves the top `arity` values down to `height`, dropping what lay between.
+#[total]
+fn keep(stack: &mut Vec<u64>, height: usize, arity: usize) -> Result<(), u8> {
+    let len = stack.len();
+    if arity > len || height > len - arity {
+        return Err(INVALID_CODE);
+    }
+    let from = len - arity;
+    if from != height {
+        let mut i = 0;
+        while i < arity {
+            let at = from + i;
+            let to = height + i;
+            if at >= stack.len() || to >= stack.len() {
+                return Err(INVALID_CODE);
+            }
+            stack[to] = stack[at];
+            i += 1;
+        }
+        stack.truncate(height + arity);
+    }
+    Ok(())
+}
+
+#[total]
+fn push_label(m: &mut Machine, label: Label) -> Result<(), u8> {
+    if m.labels.len() >= MAX_LABELS {
+        return Err(CALL_STACK);
+    }
+    m.labels.push(label);
+    Ok(())
+}
+
+/// A branch to the block `depth` levels out.
+#[total]
+fn branch(m: &mut Machine, depth: usize) -> Result<(), u8> {
+    let n = m.labels.len();
+    if m.label_base > n || depth >= n - m.label_base {
+        return Err(INVALID_CODE);
+    }
+    let at = n - 1 - depth;
+    let label = m.labels[at];
+    keep(&mut m.stack, label.height, label.arity)?;
+    m.labels.truncate(at);
+    m.pc = label.cont;
+    Ok(())
+}
+
+/// How many values function `fi` (one the module defines) gives back.
+#[total]
+fn results_of(module: &Module, fi: usize) -> Result<usize, u8> {
+    if fi >= module.funcs.len() {
+        return Err(INVALID_CODE);
+    }
+    let ty = module.funcs[fi].ty;
+    if ty >= module.types.len() {
+        return Err(INVALID_CODE);
+    }
+    Ok(module.types[ty].results.len())
+}
+
+/// Returns from the running function. Gives true if that was the outermost call.
+#[total]
+fn ret(m: &mut Machine, module: &Module) -> Result<bool, u8> {
+    let nr = results_of(module, m.fi)?;
+    keep(&mut m.stack, m.locals, nr)?;
+    m.labels.truncate(m.label_base);
+    let Some(f) = m.frames.pop() else { return Err(INVALID_CODE) };
+    m.fi = f.fi;
+    m.pc = f.pc;
+    m.locals = f.locals;
+    m.nlocals = f.nlocals;
+    m.label_base = f.labels;
+    Ok(m.frames.is_empty())
+}
+
+/// Calls the module's own function k, whose arguments are on the stack.
+#[total]
+fn enter(m: &mut Machine, module: &Module, k: usize) -> Result<(), u8> {
+    if k >= module.funcs.len() {
+        return Err(INVALID_CODE);
+    }
+    let func = &module.funcs[k];
+    if func.ty >= module.types.len() || func.code.is_empty() {
+        return Err(INVALID_CODE);
+    }
+    let ty = &module.types[func.ty];
+    let np = ty.params.len();
+    let nr = ty.results.len();
+    let len = m.stack.len();
+    if len < np {
+        return Err(INVALID_CODE);
+    }
+    if m.frames.len() >= MAX_FRAMES || m.labels.len() >= MAX_LABELS {
+        return Err(CALL_STACK);
+    }
+    if len > MAX_STACK || func.locals > MAX_STACK - len {
+        return Err(CALL_STACK);
+    }
+    let mut i = 0;
+    while i < func.locals {
+        m.stack.push(0);
+        i += 1;
+    }
+    m.frames.push(Frame { fi: m.fi, pc: m.pc, locals: m.locals, nlocals: m.nlocals, labels: m.label_base });
+    m.label_base = m.labels.len();
+    m.labels.push(Label { cont: func.code.len() - 1, height: m.stack.len(), arity: nr });
+    m.fi = k;
+    m.pc = 0;
+    m.locals = len - np;
+    m.nlocals = np + func.locals;
+    Ok(())
+}
+
+/// Whether two types are the same.
+#[total]
+fn same_type(module: &Module, a: usize, b: usize) -> bool {
+    if a >= module.types.len() || b >= module.types.len() {
+        return false;
+    }
+    let ta = &module.types[a];
+    let tb = &module.types[b];
+    crate::module::same(&ta.params, &tb.params) && crate::module::same(&ta.results, &tb.results)
+}
+
+/// Calls function f, imported or defined.
+#[total]
+fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host, f: usize) -> Result<(), u8> {
+    let nimports = inst.module.imports.len();
+    if f < nimports {
+        let imp = inst.module.imports[f];
+        if imp.ty >= inst.module.types.len() {
+            return Err(INVALID_CODE);
+        }
+        let np = inst.module.types[imp.ty].params.len();
+        return host::call(h, &mut inst.memory, imp.host, np, &mut m.stack);
+    }
+    enter(m, &inst.module, f - nimports)
+}
+
+/// One instruction. Gives true when the outermost call has returned.
+#[total]
+fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host) -> Result<bool, u8> {
+    if m.fi >= inst.module.funcs.len() {
+        return Err(INVALID_CODE);
+    }
+    let code = &inst.module.funcs[m.fi].code;
+    if m.pc >= code.len() {
+        return Err(INVALID_CODE);
+    }
+    let ins: Ins = code[m.pc];
+    m.pc += 1;
+    let op = ins.op;
+    if is_numeric(op) {
+        numeric(&mut m.stack, op)?;
+    } else if op == 0x41 || op == 0x42 {
+        push(&mut m.stack, ins.v)?;
+    } else if op >= 0x28 && op <= 0x35 {
+        let addr = lo(pop(&mut m.stack)?);
+        let v = load(&inst.memory, op, ins.a, addr)?;
+        push(&mut m.stack, v)?;
+    } else if op >= 0x36 && op <= 0x3e {
+        let v = pop(&mut m.stack)?;
+        let addr = lo(pop(&mut m.stack)?);
+        store(&mut inst.memory, op, ins.a, addr, v)?;
+    } else if op == 0x3f || op == 0x40 || op == 0xF0 || op == 0xF1 {
+        memory_op(&mut m.stack, &mut inst.memory, op)?;
+    } else if op == 0x20 || op == 0x21 || op == 0x22 {
+        let a = ins.a as usize;
+        if a >= m.nlocals || m.locals > usize::MAX - a {
+            return Err(INVALID_CODE);
+        }
+        let at = m.locals + a;
+        if op == 0x20 {
+            if at >= m.stack.len() {
+                return Err(INVALID_CODE);
+            }
+            let v = m.stack[at];
+            push(&mut m.stack, v)?;
+        } else {
+            let v = pop(&mut m.stack)?;
+            if at >= m.stack.len() {
+                return Err(INVALID_CODE);
+            }
+            m.stack[at] = v;
+            if op == 0x22 {
+                push(&mut m.stack, v)?;
+            }
+        }
+    } else if op == 0x23 {
+        let a = ins.a as usize;
+        if a >= inst.globals.len() {
+            return Err(INVALID_CODE);
+        }
+        let v = inst.globals[a];
+        push(&mut m.stack, v)?;
+    } else if op == 0x24 {
+        let a = ins.a as usize;
+        let v = pop(&mut m.stack)?;
+        if a >= inst.globals.len() {
+            return Err(INVALID_CODE);
+        }
+        inst.globals[a] = v;
+    } else if op == 0x1a {
+        pop(&mut m.stack)?;
+    } else if op == 0x1b {
+        let c = pop(&mut m.stack)?;
+        let b = pop(&mut m.stack)?;
+        let a = pop(&mut m.stack)?;
+        push(&mut m.stack, if lo(c) != 0 { a } else { b })?;
+    } else if op == 0x01 {
+    } else if op == 0x00 {
+        return Err(UNREACHABLE);
+    } else if op == 0x02 || op == 0x03 || op == 0x04 {
+        let mut go = true;
+        if op == 0x04 {
+            go = lo(pop(&mut m.stack)?) != 0;
+        }
+        let np = ins.a as usize;
+        let len = m.stack.len();
+        if np > len {
+            return Err(INVALID_CODE);
+        }
+        let label = if op == 0x03 {
+            Label { cont: ins.x, height: len - np, arity: np }
+        } else {
+            Label { cont: ins.x.wrapping_add(1), height: len - np, arity: ins.b as usize }
+        };
+        push_label(m, label)?;
+        if !go {
+            m.pc = ins.v as usize;
+        }
+    } else if op == 0x05 {
+        m.pc = ins.x;
+    } else if op == 0x0b {
+        if ins.a == 1 {
+            return ret(m, &inst.module);
+        }
+        if m.labels.len() <= m.label_base {
+            return Err(INVALID_CODE);
+        }
+        m.labels.pop();
+    } else if op == 0x0c {
+        branch(m, ins.a as usize)?;
+    } else if op == 0x0d {
+        let c = lo(pop(&mut m.stack)?);
+        if c != 0 {
+            branch(m, ins.a as usize)?;
+        }
+    } else if op == 0x0e {
+        let i = lo(pop(&mut m.stack)?);
+        let pick = if i < ins.a { i as usize } else { ins.a as usize };
+        let targets = &inst.module.funcs[m.fi].targets;
+        if ins.x > usize::MAX - pick {
+            return Err(INVALID_CODE);
+        }
+        let at = ins.x + pick;
+        if at >= targets.len() {
+            return Err(INVALID_CODE);
+        }
+        let depth = targets[at] as usize;
+        branch(m, depth)?;
+    } else if op == 0x0f {
+        return ret(m, &inst.module);
+    } else if op == 0x10 {
+        call(m, inst, h, ins.a as usize)?;
+    } else if op == 0x11 {
+        let i = lo(pop(&mut m.stack)?) as usize;
+        if i >= inst.table.len() {
+            return Err(UNDEFINED_ELEMENT);
+        }
+        let f = inst.table[i];
+        if f == NULL {
+            return Err(UNINITIALIZED);
+        }
+        let Some(t) = inst.module.type_of(f) else { return Err(INVALID_CODE) };
+        if !same_type(&inst.module, t, ins.a as usize) {
+            return Err(SIGNATURE);
+        }
+        call(m, inst, h, f)?;
+    } else {
+        return Err(INVALID_CODE);
+    }
+    Ok(false)
+}
+
+/// Calls function f with these arguments, and runs at most `fuel` instructions. On success, gives
+/// the function's results.
+#[total]
+pub fn invoke(inst: &mut Instance, h: &mut Host, f: usize, args: &[u64], fuel: u64) -> Result<Vec<u64>, u8> {
+    let mut m = Machine {
+        stack: Vec::new(),
+        frames: Vec::new(),
+        labels: Vec::new(),
+        fi: 0,
+        pc: 0,
+        locals: 0,
+        nlocals: 0,
+        label_base: 0,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        push(&mut m.stack, args[i])?;
+        i += 1;
+    }
+    let nimports = inst.module.imports.len();
+    if f < nimports {
+        call(&mut m, inst, h, f)?;
+        let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _ } = m;
+        return Ok(stack);
+    }
+    enter(&mut m, &inst.module, f - nimports)?;
+    let mut left = fuel;
+    while left > 0 {
+        left -= 1;
+        if step(&mut m, inst, h)? {
+            let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _ } = m;
+            return Ok(stack);
+        }
+    }
+    Err(FUEL)
+}
+
+/// Builds an instance: globals, memory (at most `cap` pages), table, and the active segments.
+/// It doesn't run the start function.
+#[total]
+pub fn instantiate(module: Module, cap: u32) -> Result<Instance, u8> {
+    let mut globals: Vec<u64> = Vec::new();
+    let mut i = 0;
+    while i < module.globals.len() {
+        let g = module.globals[i];
+        let v = if g.init.global {
+            let k = g.init.value as usize;
+            if k >= globals.len() { return Err(INVALID_CODE) }
+            globals[k]
+        } else {
+            g.init.value
+        };
+        globals.push(v);
+        i += 1;
+    }
+    let memory = match module.memory {
+        Some(l) => {
+            let declared = if l.has_max { l.max } else { 65536 };
+            let max = if declared < cap { declared } else { cap };
+            if l.min > max {
+                return Err(OUT_OF_BOUNDS);
+            }
+            match Memory::new(l.min, max) {
+                Some(mem) => mem,
+                None => return Err(OUT_OF_BOUNDS),
+            }
+        }
+        None => match Memory::new(0, 0) {
+            Some(mem) => mem,
+            None => return Err(OUT_OF_BOUNDS),
+        },
+    };
+    let size = match module.table {
+        Some(l) => l.min as usize,
+        None => 0,
+    };
+    let mut table: Vec<usize> = Vec::new();
+    let mut k = 0;
+    while k < size && k < crate::module::MAX_TABLE {
+        table.push(NULL);
+        k += 1;
+    }
+    let mut inst = Instance { module, memory, globals, table };
+    // Element segments: checked whole before any write.
+    let mut e = 0;
+    while e < inst.module.elems.len() {
+        let seg = &inst.module.elems[e];
+        let off = value_of(&inst.globals, seg.offset) as usize;
+        let n = seg.items.len();
+        if off > inst.table.len() || n > inst.table.len() - off {
+            return Err(TABLE_BOUNDS);
+        }
+        let mut j = 0;
+        while j < n {
+            if off + j < inst.table.len() {
+                inst.table[off + j] = seg.items[j] as usize;
+            }
+            j += 1;
+        }
+        e += 1;
+    }
+    // Data segments go in through `Memory::write`.
+    let mut d = 0;
+    while d < inst.module.datas.len() {
+        let seg = &inst.module.datas[d];
+        if seg.active {
+            let off = lo(value_of(&inst.globals, seg.offset));
+            if !inst.memory.write(off, 0, &seg.bytes) {
+                return Err(OUT_OF_BOUNDS);
+            }
+        }
+        d += 1;
+    }
+    Ok(inst)
+}
+
+#[total]
+fn value_of(globals: &[u64], it: crate::module::Init) -> u64 {
+    if it.global {
+        let k = it.value as usize;
+        if k < globals.len() { globals[k] } else { 0 }
+    } else {
+        it.value & 0xffff_ffff
+    }
+}

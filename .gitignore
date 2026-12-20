@@ -1,0 +1,4 @@
+out/
+tests/spec/testsuite/
+tests/spec/json/
+__pycache__/
