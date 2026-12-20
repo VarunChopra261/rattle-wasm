@@ -7,6 +7,7 @@
 //! A plugin's memory is reached only through `Memory`'s methods.
 
 use crate::compile::is_numeric;
+use crate::float;
 use crate::host;
 use crate::host::Host;
 use crate::memory::Memory;
@@ -236,8 +237,8 @@ fn numeric(stack: &mut Vec<u64>, op: u8) -> Result<(), u8> {
 /// How many bytes a load or store moves.
 #[total]
 fn width(op: u8) -> usize {
-    if op == 0x29 || op == 0x37 { 8 }
-    else if op == 0x28 || op == 0x34 || op == 0x35 || op == 0x36 || op == 0x3e { 4 }
+    if op == 0x29 || op == 0x37 || op == 0x2b || op == 0x39 { 8 }
+    else if op == 0x28 || op == 0x2a || op == 0x38 || op == 0x34 || op == 0x35 || op == 0x36 || op == 0x3e { 4 }
     else if op == 0x2e || op == 0x2f || op == 0x32 || op == 0x33 || op == 0x3b || op == 0x3d { 2 }
     else { 1 }
 }
@@ -446,7 +447,9 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host) -> Result<bool, u8> 
     let op = ins.op;
     if is_numeric(op) {
         numeric(&mut m.stack, op)?;
-    } else if op == 0x41 || op == 0x42 {
+    } else if float::is_float(op) {
+        float::run(&mut m.stack, op)?;
+    } else if op == 0x41 || op == 0x42 || op == 0x43 || op == 0x44 {
         push(&mut m.stack, ins.v)?;
     } else if op >= 0x28 && op <= 0x35 {
         let addr = lo(pop(&mut m.stack)?);
@@ -672,7 +675,8 @@ pub fn instantiate(module: Module, cap: u32) -> Result<Instance, u8> {
         let mut j = 0;
         while j < n {
             if off + j < inst.table.len() {
-                inst.table[off + j] = seg.items[j] as usize;
+                let item = seg.items[j];
+                inst.table[off + j] = if item == crate::module::NULL_ITEM { NULL } else { item as usize };
             }
             j += 1;
         }

@@ -15,6 +15,7 @@
 mod cli;
 mod compile;
 mod exec;
+mod float;
 mod host;
 mod job;
 mod memory;

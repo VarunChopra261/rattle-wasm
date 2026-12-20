@@ -11,8 +11,9 @@
 //! - call: `a` is the function. call_indirect: `a` is the type.
 //! - local.*, global.*: `a` is the index. Loads and stores: `a` is the offset. Constants: `v`.
 
-use crate::module::{FuncType, Func, Ins, Module, I32, I64, INVALID, MALFORMED, MAX_LOCALS, UNSUPPORTED};
-use crate::reader::{byte, s32_leb, s64_leb, u32_leb};
+use crate::module::{FuncType, Func, Ins, Module, I32, I64, F32, F64, INVALID, MALFORMED, MAX_LOCALS, UNSUPPORTED};
+use crate::float::is_float;
+use crate::reader::{byte, bytes, s32_leb, s64_leb, u32_leb};
 
 #[total]
 fn ins(op: u8) -> Ins {
@@ -30,11 +31,11 @@ fn block_type(s: &[u8], pos: &mut usize, types: &[FuncType]) -> Result<(u32, u32
         *pos += 1;
         return Ok((0, 0));
     }
-    if t == I32 || t == I64 {
+    if t == I32 || t == I64 || t == F32 || t == F64 {
         *pos += 1;
         return Ok((0, 1));
     }
-    if t == 0x7d || t == 0x7c || t == 0x7b || t == 0x70 || t == 0x6f {
+    if t == 0x7b || t == 0x70 || t == 0x6f {
         return Err(UNSUPPORTED);
     }
     if t & 0x40 != 0 && t & 0x80 == 0 {
@@ -69,8 +70,8 @@ fn memarg(s: &[u8], pos: &mut usize, most: u32) -> Result<u32, u8> {
 /// The largest alignment (as a power of 2) of a load or store.
 #[total]
 fn natural(op: u8) -> u32 {
-    if op == 0x29 || op == 0x37 { 3 }
-    else if op == 0x28 || op == 0x34 || op == 0x35 || op == 0x36 || op == 0x3e { 2 }
+    if op == 0x29 || op == 0x37 || op == 0x2b || op == 0x39 { 3 }
+    else if op == 0x28 || op == 0x2a || op == 0x38 || op == 0x34 || op == 0x35 || op == 0x36 || op == 0x3e { 2 }
     else if op == 0x2e || op == 0x2f || op == 0x32 || op == 0x33 || op == 0x3b || op == 0x3d { 1 }
     else { 0 }
 }
@@ -103,8 +104,8 @@ pub fn function(s: &[u8], m: &Module, k: usize) -> Result<Func, u8> {
     for _ in 0..groups {
         let Some(n) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
         let Some(t) = byte(s, &mut pos) else { return Err(MALFORMED) };
-        if t != I32 && t != I64 {
-            return Err(if t == 0x7d || t == 0x7c || t == 0x7b { UNSUPPORTED } else { MALFORMED });
+        if t != I32 && t != I64 && t != F32 && t != F64 {
+            return Err(if t == 0x7b || t == 0x70 || t == 0x6f { UNSUPPORTED } else { MALFORMED });
         }
         if n as usize > MAX_LOCALS || locals > MAX_LOCALS - n as usize {
             return Err(UNSUPPORTED);
@@ -219,7 +220,7 @@ pub fn function(s: &[u8], m: &Module, k: usize) -> Result<Func, u8> {
             if n != 1 {
                 return Err(INVALID);
             }
-            if t != I32 && t != I64 {
+            if t != I32 && t != I64 && t != F32 && t != F64 {
                 return Err(UNSUPPORTED);
             }
             code.push(ins(0x1b));
@@ -238,8 +239,6 @@ pub fn function(s: &[u8], m: &Module, k: usize) -> Result<Func, u8> {
                 return Err(INVALID);
             }
             code.push(Ins { op, a: i, b: 0, x: 0, v: 0 });
-        } else if op == 0x2a || op == 0x2b || op == 0x38 || op == 0x39 {
-            return Err(UNSUPPORTED);
         } else if op >= 0x28 && op <= 0x3e {
             let offset = memarg(s, &mut pos, natural(op))?;
             if !has_memory {
@@ -261,9 +260,23 @@ pub fn function(s: &[u8], m: &Module, k: usize) -> Result<Func, u8> {
         } else if op == 0x42 {
             let Some(v) = s64_leb(s, &mut pos) else { return Err(MALFORMED) };
             code.push(Ins { op, a: 0, b: 0, x: 0, v });
+        } else if op == 0x43 || op == 0x44 {
+            let n = if op == 0x43 { 4 } else { 8 };
+            let Some(raw) = bytes(s, &mut pos, n) else { return Err(MALFORMED) };
+            let mut v: u64 = 0;
+            let mut i = raw.len();
+            while i > 0 {
+                i -= 1;
+                v = (v << 8) | (raw[i] as u64);
+            }
+            code.push(Ins { op, a: 0, b: 0, x: 0, v });
+        } else if is_float(op) {
+            code.push(ins(op));
         } else if op == 0xfc {
             let Some(sub) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
-            if sub == 10 {
+            if sub < 8 {
+                code.push(ins(0xE0 + sub as u8));
+            } else if sub == 10 {
                 let Some(z1) = byte(s, &mut pos) else { return Err(MALFORMED) };
                 let Some(z2) = byte(s, &mut pos) else { return Err(MALFORMED) };
                 if z1 != 0 || z2 != 0 {
@@ -285,8 +298,6 @@ pub fn function(s: &[u8], m: &Module, k: usize) -> Result<Func, u8> {
             } else {
                 return Err(UNSUPPORTED);
             }
-        } else if (op >= 0x43 && op <= 0x44) || (op >= 0x5b && op <= 0x66) || (op >= 0x8b && op <= 0xbf) {
-            return Err(UNSUPPORTED);
         } else if op >= 0xd0 && op <= 0xd2 {
             return Err(UNSUPPORTED);
         } else if op == 0xfd {

@@ -11,6 +11,8 @@ use crate::reader::{byte, bytes, name, s32_leb, s64_leb, u32_leb};
 
 pub const I32: u8 = 0x7f;
 pub const I64: u8 = 0x7e;
+pub const F32: u8 = 0x7d;
+pub const F64: u8 = 0x7c;
 
 /// Why a module was refused.
 pub const MALFORMED: u8 = 1;
@@ -22,6 +24,9 @@ pub const TOO_LARGE: u8 = 5;
 /// The most locals a function may declare, the most items in a vector, and the largest table.
 pub const MAX_LOCALS: usize = 50_000;
 pub const MAX_TABLE: usize = 1 << 20;
+
+/// An element segment's null reference.
+pub const NULL_ITEM: u32 = u32::MAX;
 
 #[derive(Drop)]
 pub struct FuncType {
@@ -151,9 +156,9 @@ pub fn same(a: &[u8], b: &[u8]) -> bool {
 
 #[total]
 fn value_type(t: u8) -> Result<u8, u8> {
-    if t == I32 || t == I64 {
+    if t == I32 || t == I64 || t == F32 || t == F64 {
         Ok(t)
-    } else if t == 0x7d || t == 0x7c || t == 0x7b || t == 0x70 || t == 0x6f {
+    } else if t == 0x7b || t == 0x70 || t == 0x6f {
         Err(UNSUPPORTED)
     } else {
         Err(MALFORMED)
@@ -231,6 +236,18 @@ fn init(s: &[u8], pos: &mut usize, t: u8, known: usize, globals: &[Global]) -> R
         }
         Init { global: true, value: g as u64 }
     } else if op == 0x43 || op == 0x44 {
+        let n = if op == 0x43 { 4 } else { 8 };
+        if (op == 0x43 && t != F32) || (op == 0x44 && t != F64) { return Err(INVALID) }
+        let Some(raw) = bytes(s, pos, n) else { return Err(MALFORMED) };
+        let mut v: u64 = 0;
+        let mut i = raw.len();
+        while i > 0 {
+            i -= 1;
+            v = (v << 8) | (raw[i] as u64);
+        }
+        Init { global: false, value: v }
+    } else if op == 0x6a || op == 0x6b || op == 0x6c || op == 0x7c || op == 0x7d || op == 0x7e || op == 0xd0 || op == 0xd2 {
+        // Extended constant expressions and references, which come later than this subset.
         return Err(UNSUPPORTED);
     } else {
         return Err(INVALID);
@@ -412,28 +429,74 @@ fn export_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
     if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
 }
 
-/// Section 9. Only the form with an offset into table 0 and a list of functions.
+/// Section 9. Active segments of functions or null references for table 0; passive and declared
+/// segments are read and dropped, since no instruction here uses them.
 #[total]
 fn element_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
     let mut pos = 0;
     let n = count(s, &mut pos)?;
     for _ in 0..n {
         let Some(flags) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
-        if flags != 0 {
-            return Err(UNSUPPORTED);
+        if flags > 7 {
+            return Err(MALFORMED);
         }
-        let known = m.globals.len();
-        let offset = init(s, &mut pos, I32, known, &m.globals)?;
+        let active = flags & 1 == 0;
+        let exprs = flags & 4 != 0;
+        if flags == 2 || flags == 6 {
+            let Some(table) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
+            if table != 0 {
+                return Err(UNSUPPORTED);
+            }
+        }
+        let mut offset = Init { global: false, value: 0 };
+        if active {
+            if m.table.is_none() {
+                return Err(INVALID);
+            }
+            let known = m.globals.len();
+            offset = init(s, &mut pos, I32, known, &m.globals)?;
+        }
+        if flags != 0 && flags != 4 {
+            // The kind of element (0 for functions) or, with expressions, a reference type.
+            let Some(kind) = byte(s, &mut pos) else { return Err(MALFORMED) };
+            if (!exprs && kind != 0) || (exprs && kind != 0x70) {
+                return Err(UNSUPPORTED);
+            }
+        }
         let k = count(s, &mut pos)?;
         let mut items = Vec::new();
         for _ in 0..k {
-            let Some(f) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
-            if f as usize >= m.func_count() {
+            let f = if exprs {
+                let Some(op) = byte(s, &mut pos) else { return Err(MALFORMED) };
+                let f = if op == 0xd2 {
+                    let Some(f) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
+                    f
+                } else if op == 0xd0 {
+                    let Some(t) = byte(s, &mut pos) else { return Err(MALFORMED) };
+                    if t != 0x70 {
+                        return Err(UNSUPPORTED);
+                    }
+                    NULL_ITEM
+                } else {
+                    return Err(UNSUPPORTED);
+                };
+                let Some(end) = byte(s, &mut pos) else { return Err(MALFORMED) };
+                if end != 0x0b {
+                    return Err(INVALID);
+                }
+                f
+            } else {
+                let Some(f) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
+                f
+            };
+            if f != NULL_ITEM && f as usize >= m.func_count() {
                 return Err(INVALID);
             }
             items.push(f);
         }
-        m.elems.push(Segment { offset, items });
+        if active {
+            m.elems.push(Segment { offset, items });
+        }
     }
     if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
 }

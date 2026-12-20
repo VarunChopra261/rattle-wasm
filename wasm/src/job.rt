@@ -18,7 +18,7 @@ use crate::exec;
 use crate::exec::Instance;
 use crate::host::Host;
 use crate::module;
-use crate::module::{Module, I32, I64};
+use crate::module::{Module, F32, F64, I32, I64};
 use crate::reader::{byte, bytes};
 use crate::text::{push_dec, push_str};
 
@@ -61,6 +61,7 @@ pub fn trap_message(code: u8) -> &'static [u8] {
     else if code == exec::FUEL { b"out of fuel" }
     else if code == exec::TABLE_BOUNDS { b"out of bounds table access" }
     else if code == exec::OUTPUT_LIMIT { b"output limit reached" }
+    else if code == crate::float::BAD_CONVERSION { b"invalid conversion to integer" }
     else { b"invalid code" }
 }
 
@@ -90,6 +91,12 @@ fn push_value(out: &mut Vec<u8>, t: u8, v: u64) {
     if t == I64 {
         push_str(out, b" i64:");
         push_dec(out, v);
+    } else if t == F64 {
+        push_str(out, b" f64:");
+        push_dec(out, v);
+    } else if t == F32 {
+        push_str(out, b" f32:");
+        push_dec(out, v & 0xffff_ffff);
     } else {
         push_str(out, b" i32:");
         push_dec(out, v & 0xffff_ffff);
@@ -111,7 +118,7 @@ fn invoke(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host) -> boo
         let Some(t) = byte(job, pos) else { return false };
         let Some(v) = u64_le(job, pos) else { return false };
         types.push(t);
-        args.push(if t == I32 { v & 0xffff_ffff } else { v });
+        args.push(if t == I32 || t == F32 { v & 0xffff_ffff } else { v });
     }
     let Some(fuel) = u64_le(job, pos) else { return false };
     let Some(f) = find_export(&inst.module, name, 0) else {
