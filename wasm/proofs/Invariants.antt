@@ -121,6 +121,8 @@ exec-instantiate = record {
   loop-j-measure = λ now. now.n - now.j;
   loop-d = λ _. ⊤;
   loop-d-measure = λ now. length now.inst.module.datas - now.d;
+  loop-s = λ _. ⊤;
+  loop-s-measure = λ now. length now.module.datas - now.s;
 }
 
 abbrev pub host-call : given.host-call-given

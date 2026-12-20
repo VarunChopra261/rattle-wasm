@@ -1,0 +1,18 @@
+#!/bin/bash
+# Copyright 2026 Varun Chopra
+# SPDX-License-Identifier: Apache-2.0
+# Runs every test against a runner (by default the verified build in bin/).
+# Needs wasm-tools and the wasmtime Python package (see docs/TESTING.md).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+runner=${1:-bin/wasm-run-linux-x86_64}
+tests/spec/get-testsuite.sh
+echo "== official tests"; python3 tests/spec/run_spec.py "$runner" tests/spec/testsuite | tail -1
+echo "== attacks"; python3 tests/attacks/run_attacks.py "$runner" | tail -1
+echo "== against Wasmtime"; python3 tests/fuzz/differential.py "$runner" ${FUZZ:-2000} 1 | tail -1
+echo "== damaged modules"; python3 tests/fuzz/mutate.py "$runner" ${FUZZ:-2000} 1 | tail -1
+echo "== sample plugins"
+printf 'hello\n' | tools/wasm-run plugins/sha256.wasm --runner "$runner" | grep -q 5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03
+printf 'one two\nthree\n' | tools/wasm-run plugins/wordcount.wasm --runner "$runner" | tr '\n' ' ' | grep -q 'lines 2 words 3 bytes 14'
+tools/wasm-run plugins/hello.wasm --runner "$runner" --call add 40 2 < /dev/null | grep -q '=> i32:42'
+echo "all sample plugins give the expected output"

@@ -18,7 +18,7 @@ DEFAULT = ("address align binary-leb128 block br br_if br_table call call_indire
            "elem endianness exports fac forward func func_ptrs global i32 i64 if int_exprs int_literals labels "
            "left-to-right load local_get local_set local_tee loop memory memory_copy memory_fill memory_grow "
            "memory_redundancy memory_size memory_trap nop return select stack start store switch traps "
-           "unreachable unwind conversions f32 f64 f32_bitwise f64_bitwise f32_cmp f64_cmp float_exprs float_literals float_memory float_misc").split()
+           "unreachable unwind conversions f32 f64 f32_bitwise f64_bitwise f32_cmp f64_cmp float_exprs float_literals float_memory float_misc memory_init bulk").split()
 TYPES = {"i32": w.I32, "i64": w.I64, "f32": 0x7d, "f64": 0x7c}
 NAMES = {w.I32: "i32", w.I64: "i64", 0x7d: "f32", 0x7c: "f64"}
 

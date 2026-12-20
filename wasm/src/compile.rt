@@ -256,6 +256,18 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
         let Some(sub) = u32_leb(s, pos) else { return Err(MALFORMED) };
         if sub < 8 {
             b.code.push(ins(0xE0 + sub as u8));
+        } else if sub == 8 || sub == 9 {
+            let Some(d) = u32_leb(s, pos) else { return Err(MALFORMED) };
+            if sub == 8 {
+                let Some(z) = byte(s, pos) else { return Err(MALFORMED) };
+                if z != 0 {
+                    return Err(MALFORMED);
+                }
+                if !cx.has_memory {
+                    return Err(INVALID);
+                }
+            }
+            b.code.push(Ins { op: if sub == 8 { 0xF2 } else { 0xF3 }, a: d, b: 0, x: 0, v: 0 });
         } else if sub == 10 {
             let Some(z1) = byte(s, pos) else { return Err(MALFORMED) };
             let Some(z2) = byte(s, pos) else { return Err(MALFORMED) };

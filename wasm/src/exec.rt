@@ -42,6 +42,8 @@ pub struct Instance {
     pub memory: Memory,
     pub globals: Vec<u64>,
     pub table: Vec<usize>,
+    /// Which data segments have been dropped, by `data.drop` or by being active.
+    pub dropped: Vec<bool>,
 }
 
 /// A caller's place, kept while it waits.
@@ -473,6 +475,29 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host) -> Result<bool, u8>
         store(&mut inst.memory, op, ins.a, addr, v)?;
     } else if op == 0x3f || op == 0x40 || op == 0xF0 || op == 0xF1 {
         memory_op(&mut m.stack, &mut inst.memory, op)?;
+    } else if op == 0xF2 {
+        let n = lo(pop(&mut m.stack)?) as usize;
+        let from = lo(pop(&mut m.stack)?) as usize;
+        let d = lo(pop(&mut m.stack)?);
+        let k = ins.a as usize;
+        if k >= inst.module.datas.len() || k >= inst.dropped.len() {
+            return Err(INVALID_CODE);
+        }
+        let bytes = &inst.module.datas[k].bytes;
+        let have = if inst.dropped[k] { 0 } else { bytes.len() };
+        if from > have || n > have - from {
+            return Err(OUT_OF_BOUNDS);
+        }
+        // The bytes go in through `Memory::write`, like any store.
+        if !inst.memory.write(d, 0, &bytes[from..from + n]) {
+            return Err(OUT_OF_BOUNDS);
+        }
+    } else if op == 0xF3 {
+        let k = ins.a as usize;
+        if k >= inst.dropped.len() {
+            return Err(INVALID_CODE);
+        }
+        inst.dropped[k] = true;
     } else if op == 0x20 || op == 0x21 || op == 0x22 {
         let a = ins.a as usize;
         if a >= m.nlocals || m.locals > usize::MAX - a {
@@ -678,7 +703,13 @@ pub fn instantiate(module: Module, cap: u32) -> Result<Instance, u8> {
         table.push(NULL);
         k += 1;
     }
-    let mut inst = Instance { module, memory, globals, table };
+    let mut dropped: Vec<bool> = Vec::new();
+    let mut s = 0;
+    while s < module.datas.len() {
+        dropped.push(module.datas[s].active);
+        s += 1;
+    }
+    let mut inst = Instance { module, memory, globals, table, dropped };
     // Element segments: checked whole before any write.
     let mut e = 0;
     while e < inst.module.elems.len() {

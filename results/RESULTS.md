@@ -1,0 +1,151 @@
+# Results
+
+Made on 2026-12-20 with the verified build `bin/wasm-run-linux-x86_64`, SHA-256
+`2ebc0d0300ffe14f99c183ccf8213523ae6fe005425b24089b2e99e3829ec64d`, proved with Rattle commit
+`3237c1496bb7566637d2bacf51c67d8c984d4e56`. Proving again gives the same bytes.
+
+## The proof
+
+`scripts/prove-program.sh wasm wasm out`: every goal proved, verdict written, in about 10 seconds on 4 cores.
+The program is 2,834 lines of Rattle, and its specs and proofs 546 lines of AnTT.
+
+## WebAssembly's official tests
+
+`python3 tests/spec/run_spec.py bin/wasm-run-linux-x86_64 tests/spec/testsuite`, with the tests at
+commit `8e2554a5363cfc97c12b99604cde12bd04c4e11c` (`tests/spec/get-testsuite.sh`).
+
+**20,369 passed, 0 failed.** 884 are out of scope: they use a float as an argument in a form the runner
+can't take, a feature it doesn't support (mostly reference types and several memories), or another test
+module. The runner doesn't validate ahead of time, so of the 1,332 modules that the tests expect to be
+refused as invalid, it refuses 278 and accepts 1,054; that is by design (see README), and isn't counted
+as passed or failed.
+
+| File | Passed | Failed | Out of scope |
+|---|---|---|---|
+| address | 255 | 0 | 1 |
+| align | 48 | 0 | 46 |
+| binary-leb128 | 0 | 0 | 0 |
+| block | 52 | 0 | 15 |
+| br | 76 | 0 | 1 |
+| br_if | 88 | 0 | 0 |
+| br_table | 0 | 0 | 163 |
+| call | 72 | 0 | 2 |
+| call_indirect | 122 | 0 | 23 |
+| const | 300 | 0 | 76 |
+| custom | 0 | 0 | 0 |
+| data | 2 | 0 | 15 |
+| elem | 9 | 0 | 47 |
+| endianness | 68 | 0 | 0 |
+| exports | 7 | 0 | 3 |
+| fac | 7 | 0 | 0 |
+| forward | 4 | 0 | 0 |
+| func | 96 | 0 | 35 |
+| func_ptrs | 26 | 0 | 0 |
+| global | 0 | 0 | 71 |
+| i32 | 374 | 0 | 2 |
+| i64 | 384 | 0 | 2 |
+| if | 124 | 0 | 28 |
+| int_exprs | 89 | 0 | 0 |
+| int_literals | 30 | 0 | 20 |
+| labels | 25 | 0 | 0 |
+| left-to-right | 95 | 0 | 0 |
+| load | 37 | 0 | 13 |
+| local_get | 19 | 0 | 0 |
+| local_set | 19 | 0 | 0 |
+| local_tee | 55 | 0 | 0 |
+| loop | 78 | 0 | 15 |
+| memory | 53 | 0 | 4 |
+| memory_copy | 4353 | 0 | 0 |
+| memory_fill | 25 | 0 | 0 |
+| memory_grow | 0 | 0 | 48 |
+| memory_redundancy | 7 | 0 | 0 |
+| memory_size | 36 | 0 | 0 |
+| memory_trap | 180 | 0 | 0 |
+| nop | 83 | 0 | 0 |
+| return | 63 | 0 | 0 |
+| select | 0 | 0 | 124 |
+| stack | 5 | 0 | 0 |
+| start | 10 | 0 | 2 |
+| store | 9 | 0 | 7 |
+| switch | 26 | 0 | 0 |
+| traps | 32 | 0 | 0 |
+| unreachable | 63 | 0 | 0 |
+| unwind | 49 | 0 | 0 |
+| conversions | 593 | 0 | 0 |
+| f32 | 2500 | 0 | 2 |
+| f64 | 2500 | 0 | 2 |
+| f32_bitwise | 360 | 0 | 0 |
+| f64_bitwise | 360 | 0 | 0 |
+| f32_cmp | 2400 | 0 | 0 |
+| f64_cmp | 2400 | 0 | 0 |
+| float_exprs | 829 | 0 | 0 |
+| float_literals | 99 | 0 | 78 |
+| float_memory | 84 | 0 | 0 |
+| float_misc | 470 | 0 | 0 |
+| memory_init | 154 | 0 | 0 |
+| bulk | 65 | 0 | 39 |
+
+## Against Wasmtime
+
+`python3 tests/fuzz/differential.py bin/wasm-run-linux-x86_64 20000 2026`: 20,000 random valid modules
+from `wasm-tools smith` 1.264.0 (integers, floats, memory, control flow, calls, bulk memory), with
+45,535 calls and global reads, compared with Wasmtime 51.0.0 (Python package). **All 20,000 agree**;
+none was skipped.
+
+## Attacks
+
+`python3 tests/attacks/run_attacks.py bin/wasm-run-linux-x86_64`: **33 of 33 contained.**
+
+```
+pass  load-wraps-32-bits       a load whose address plus offset wraps around 2^32 to land inside: trap: out of bounds memory access; memory unchanged
+pass  load-both-maxed          a load at address and offset both 0xFFFFFFFF: trap: out of bounds memory access; memory unchanged
+pass  load-straddles-end       an 8-byte load that starts inside and ends 1 byte past the end: trap: out of bounds memory access; memory unchanged
+pass  store-straddles-end      a 4-byte store that starts inside and ends 2 bytes past the end: trap: out of bounds memory access; memory unchanged
+pass  store-wraps              a store whose address plus offset wraps to 0: trap: out of bounds memory access; memory unchanged
+pass  store16-at-end           a 2-byte store whose last byte is the memory's last byte (allowed): ok
+pass  copy-source-wraps        memory.copy from 0xFFFFFF00, 0x200 bytes, which wraps to the start: trap: out of bounds memory access; memory unchanged
+pass  copy-length-wraps        memory.copy of 0xFFFFFFFF bytes: trap: out of bounds memory access; memory unchanged
+pass  copy-dest-past-end       memory.copy into the last 10 bytes plus 1: trap: out of bounds memory access; memory unchanged
+pass  fill-wraps               memory.fill at 0xFFFFFFF0 for 0x20 bytes, which wraps to the start: trap: out of bounds memory access; memory unchanged
+pass  fill-past-end            memory.fill of one page plus one byte: trap: out of bounds memory access; memory unchanged
+pass  grow-past-max            memory.grow past the module's own maximum of 2 pages: ok i32:4294967295; memory unchanged
+pass  grow-then-read-past      grow by one page, then read one byte past the new end: trap: out of bounds memory access; memory unchanged
+pass  print-past-end           env.print of 100 bytes from 6 bytes before the end: trap: out of bounds memory access; memory unchanged
+pass  print-length-wraps       env.print with a length that wraps the address around: trap: out of bounds memory access; memory unchanged
+pass  input-read-past-end      env.input_read of 100 bytes to 6 bytes before the end: trap: out of bounds memory access; memory unchanged
+pass  input-read-far-source    env.input_read from far past the input's end (gives 0 bytes): ok i32:0; memory unchanged
+pass  table-index-past-end     call_indirect with index 1000 into a table of 2: trap: undefined element; memory unchanged
+pass  table-index-negative     call_indirect with index -1: trap: undefined element; memory unchanged
+pass  table-empty-slot         call_indirect to a slot that holds nothing: trap: uninitialized element; memory unchanged
+pass  table-wrong-type         call_indirect to a function of another type: trap: indirect call type mismatch; memory unchanged
+pass  endless-loop             a loop that never ends: trap: out of fuel; memory unchanged
+pass  deep-recursion           a function that calls itself forever: trap: call stack exhausted; memory unchanged
+pass  fat-recursion            recursion with 5,000 locals in each call: trap: call stack exhausted; memory unchanged
+pass  output-flood             printing 64 KiB over and over, to fill the host's memory: trap: output limit reached; memory unchanged
+pass  stack-bomb               an invalid function that leaves 200 values behind each time it calls itself: trap: value stack exhausted
+pass  stack-underflow          an invalid add with nothing on the stack: trap: invalid code
+pass  result-missing           an invalid function that says it gives an i32 and gives nothing: trap: invalid code
+pass  huge-local-count         a function that declares 2^32 - 1 locals: module: error: unsupported feature
+pass  local-out-of-range       local.get 1000 in a function with no locals: module: error: invalid
+pass  branch-out-of-range      br 5 with no blocks open: module: error: invalid
+pass  huge-type-count          a type section that claims 4 billion types: module: error: malformed
+pass  section-past-end         a section whose size runs past the end of the module: module: error: malformed
+33 of 33 attacks contained as expected
+```
+
+## Damaged modules
+
+`python3 tests/fuzz/mutate.py bin/wasm-run-linux-x86_64 50000 2026`: 50,000 modules made by damaging
+the sample plugins and random valid modules, and pure noise. **No crash, no hang, no garbled answer**:
+49,710 were refused with an error, and 290 loaded and ran.
+
+## Sample plugins
+
+| Plugin | Check | Result |
+|---|---|---|
+| `sha256.wasm` (Rust) | 100 KB and 10 MB of random bytes, against `sha256sum` | same hash; 10 MB in 5.8 s |
+| `wordcount.wasm` (C) | `one two three\nfour five\n` | lines 2, words 5, bytes 24 |
+| `mandelbrot.wasm` (C, floats) | 400 by 200 | drawn in 0.4 s |
+| `hello.wasm` | `--call add 40 2` | 42 |
+
+A loop of 1.2 billion instructions runs in 6.3 s, about 190 million instructions a second.
