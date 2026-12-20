@@ -135,6 +135,10 @@ fn invoke(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host) -> boo
     }
     match exec::invoke(inst, h, f, &args, fuel) {
         Ok(results) => {
+            if t >= inst.module.types.len() {
+                trap(&mut h.out, exec::INVALID_CODE);
+                return true;
+            }
             let rt = &inst.module.types[t].results;
             if results.len() != rt.len() {
                 trap(&mut h.out, exec::INVALID_CODE);

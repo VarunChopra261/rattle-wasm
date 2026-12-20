@@ -38,7 +38,9 @@ fn b64(x: MaybeNan<f64>) -> u64 {
 }
 
 #[total]
-fn flag(b: bool) -> u64 {
+fn flag(b: bool) -> u64
+    ensures { result ≤ 1 }
+{
     if b { 1 } else { 0 }
 }
 
@@ -180,7 +182,7 @@ fn convert(x: MaybeNan<f64>, low: f64, high: f64, saturate: bool) -> Result<(), 
 #[total]
 fn truncate(op: u8, a: u64) -> Result<u64, u8> {
     let sat = op >= 0xE0;
-    let k = if sat { op - 0xE0 } else if op <= 0xab { op - 0xa8 } else { op - 0xae + 4 };
+    let k = if sat { op.wrapping_sub(0xE0) } else if op <= 0xab { op.wrapping_sub(0xa8) } else { op.wrapping_sub(0xaa) };
     // k: 0 i32 from f32 signed, 1 unsigned, 2 i32 from f64 signed, 3 unsigned, 4..7 the same to i64.
     let from32 = k % 4 < 2;
     let x = if from32 { let v: MaybeNan<f64> = FloatCast::cast(f32_of(a)); v } else { f64_of(a) };

@@ -1,0 +1,140 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The loops' invariants and measures. Each `while` loop needs a measure that falls each time round,
+-- which is what proves that it ends.
+from RattleGenerated.Prelude use ThisTarget, ⊤
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌≤◌, ◌<◌, ◌+◌, ◌-◌, ◌*◌
+from Rattle.wasm.specs.Filter use Moved, ReadAll
+from Rattle.std.specs.System.Io use bytes_in, bytes_out
+use Rattle.wasm.crate.given {𝓁} as given
+from native.List use length, take
+from std.List use []
+from std.List use List, ◌++◌
+from std.Path use ◌≡◌
+
+-- Adapted from Rattle's examples/zlib/cli, by way of rattle-markdown.
+abbrev pub cli-read_input : given.cli-read_input-given
+cli-read_input = record {
+  loop-buffer =
+      λ now. Moved now.io.now (take now.filled now.buffer) [] × (now.filled ≤ length now.buffer);
+}
+
+abbrev pub cli-write_output : given.cli-write_output-given
+cli-write_output = record {
+  loop-waiting = λ now.
+      Moved now.io.now (bytes_in 0 now.io.old) (bytes_out 1 now.io.now)
+      × ReadAll now.io.now
+      × (bytes_out 1 now.io.now ++ now.waiting.now ≡ now.args.output.now);
+}
+
+abbrev pub text-push_str : given.text-push_str-given
+text-push_str = record { loop-i = λ _. ⊤; loop-i-measure = λ now. length now.s - now.i }
+
+abbrev pub text-push_dec : given.text-push_dec-given
+text-push_dec = record {
+  loop-i = λ now. length now.digits ≡ 20;
+  loop-start = λ now. length now.digits ≡ 20;
+  loop-start-measure = λ now. 19 - now.start;
+  loop-start-2 = λ now. length now.digits ≡ 20;
+  loop-start-2-measure = λ now. 20 - now.start;
+}
+
+abbrev pub module-same : given.module-same-given
+module-same = record { loop-i = λ _. ⊤; loop-i-measure = λ now. length now.a - now.i }
+
+abbrev pub module-init : given.module-init-given
+module-init = record { loop-i = λ now. now.i ≤ length now.raw.now; loop-i-measure = λ now. now.i }
+
+abbrev pub module-export_section : given.module-export_section-given
+module-export_section = record {
+  loop-s = λ _. ⊤;
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.nm - now.i;
+}
+
+abbrev pub module-data_section : given.module-data_section-given
+module-data_section = record {
+  loop-s = λ _. ⊤;
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.data - now.i;
+}
+
+abbrev pub module-decode : given.module-decode-given
+module-decode = record { loop-pos = λ _. ⊤; loop-pos-measure = λ now. length now.b - now.pos }
+
+abbrev pub compile-function : given.compile-function-given
+compile-function = record {
+  loop-s = λ now. now.locals ≤ 50000;
+  loop-pos = λ _. ⊤;
+  loop-pos-measure = λ now. length now.s - now.pos;
+}
+
+abbrev pub compile-instruction : given.compile-instruction-given
+compile-instruction = record {
+  loop-s = λ now. now.args.pos.old ≤ now.pos.old;
+  loop-i = λ now. now.i ≤ length now.raw.now;
+  loop-i-measure = λ now. now.i;
+}
+
+-- The readers' loops keep `pos` within the bytes, and never move it back.
+abbrev pub reader-u32_leb : given.reader-u32_leb-given
+reader-u32_leb = record {
+  loop-i = λ now. (now.args.pos.old ≤ now.pos.old)
+      × (now.args.pos.old ≤ length now.b.now → now.pos.old ≤ length now.b.now);
+}
+
+abbrev pub reader-s_leb : given.reader-s_leb-given
+reader-s_leb = record {
+  loop-i = λ now. (now.args.pos.old ≤ now.pos.old)
+      × (now.args.pos.old ≤ length now.b.now → now.pos.old ≤ length now.b.now);
+}
+
+abbrev pub exec-load : given.exec-load-given
+exec-load = record { loop-i = λ now. now.i ≤ length now.bytes.now; loop-i-measure = λ now. now.i }
+
+abbrev pub exec-keep : given.exec-keep-given
+exec-keep = record { loop-i = λ _. ⊤; loop-i-measure = λ now. now.arity - now.i }
+
+abbrev pub exec-enter : given.exec-enter-given
+exec-enter = record { loop-i = λ _. ⊤; loop-i-measure = λ now. now.func.locals - now.i }
+
+abbrev pub exec-invoke : given.exec-invoke-given
+exec-invoke = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.values - now.i;
+  loop-left = λ _. ⊤;
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub exec-instantiate : given.exec-instantiate-given
+exec-instantiate = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.module.globals - now.i;
+  loop-k = λ _. ⊤;
+  loop-k-measure = λ now. now.size - now.k;
+  loop-e = λ _. ⊤;
+  loop-e-measure = λ now. length now.inst.module.elems - now.e;
+  loop-j = λ _. ⊤;
+  loop-j-measure = λ now. now.n - now.j;
+  loop-d = λ _. ⊤;
+  loop-d-measure = λ now. length now.inst.module.datas - now.d;
+}
+
+abbrev pub host-call : given.host-call-given
+host-call = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.bytes - now.i;
+  loop-i-then-id-eq6 = λ _. ⊤;
+  loop-i-then-id-eq6-measure = λ now. now.np - now.i;
+}
+
+abbrev pub job-find_export : given.job-find_export-given
+job-find_export = record { loop-i = λ _. ⊤; loop-i-measure = λ now. length now.m.exports - now.i }
+
+abbrev pub job-invoke : given.job-invoke-given
+job-invoke = record { loop-job = λ _. ⊤; loop-i = λ _. ⊤; loop-i-measure = λ now. length now.results - now.i }
+
+abbrev pub job-run : given.job-run-given
+job-run = record { loop-i = λ _. ⊤; loop-i-measure = λ now. length now.input - now.i; loop-job = λ _. ⊤ }

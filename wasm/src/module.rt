@@ -560,7 +560,7 @@ fn data_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
 /// The order in which sections must come. Custom sections (0) may come anywhere.
 #[total]
 fn rank(id: u8) -> u8 {
-    if id == 12 { 10 } else if id >= 10 { id + 1 } else { id }
+    if id == 12 { 10 } else if id == 10 { 11 } else if id == 11 { 12 } else { id }
 }
 
 /// Decodes a module from its binary form.

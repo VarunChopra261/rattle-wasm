@@ -1,5 +1,9 @@
 -- Copyright 2026 Varun Chopra
 -- SPDX-License-Identifier: Apache-2.0
+
+-- What a program from standard input to standard output claims of its system calls
+pub mod Filter
+
 from Prim.Native.Nat use ℕ
 from std.List use List
 from RattleGenerated.Prelude use ⊤

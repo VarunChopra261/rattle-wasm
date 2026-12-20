@@ -1,0 +1,36 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `memory.rt`: that each method changes exactly the bytes its contract names.
+from RattleGenerated.Prelude use ThisTarget
+mod Memory {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm.crate.needs {𝓁} as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use replicate
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use take-take, lengths, elements, length-replicate, take_left, take-append, drop-append, take_of_length-le, drop_of_length-le
+from std.List use append-nil, append_assoc
+
+pub memory-impl-Memory-write-returns-clause-inside : needs.memory-impl-Memory-write-returns-clause-inside-goal
+memory-impl-Memory-write-returns-clause-inside known _ = grind (take-take, lengths)
+
+pub memory-impl-Memory-grow-returns-clause-grown : needs.memory-impl-Memory-grow-returns-clause-grown-goal
+memory-impl-Memory-grow-returns-clause-grown known o e =
+  let old_is : known.args.self.old ≡ known.fields_of-self.bytes = known.fields_of-self.is in
+  let new_is : known.args.self.new ≡ known.borrow-extend_zeroed.new = known.end-self in
+  let ext = known.extend_zeroed.ensures.value in
+  let inv : (length known.fields_of-self.bytes ≡ known.fields_of-self.pages * 65536)
+      × (known.fields_of-self.pages ≤ known.fields_of-self.max) × (known.fields_of-self.max ≤ 65536) =
+    known.invariant_of-self.sized in
+  let same : known.fields_of-self.pages ≡ o = grind_qf (e) in
+  let grown : length known.args.self.new ≡ length known.args.self.old + known.args.delta * 65536 =
+    grind (old_is, new_is, ext, length-replicate, lengths) in
+  (grind (old_is, inv.0, same), grown, grind (grown, old_is, inv.0, inv.1, inv.2),
+    grind (old_is, new_is, ext, take_left))
+
+pub memory-impl-Memory-fill-returns-clause-inside : needs.memory-impl-Memory-fill-returns-clause-inside-goal
+memory-impl-Memory-fill-returns-clause-inside known _ = grind (take-take, lengths, take-append, drop-append, take_of_length-le, drop_of_length-le, append-nil, append_assoc)

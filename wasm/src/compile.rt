@@ -22,7 +22,9 @@ fn ins(op: u8) -> Ins {
 
 /// A block type: how many values a block takes and how many it gives.
 #[total]
-fn block_type(s: &[u8], pos: &mut usize, types: &[FuncType]) -> Result<(u32, u32), u8> {
+fn block_type(s: &[u8], pos: &mut usize, types: &[FuncType]) -> Result<(u32, u32), u8>
+    ensures stays { pos.old ≤ pos.new }
+{
     if *pos >= s.len() {
         return Err(MALFORMED);
     }
@@ -58,7 +60,9 @@ fn block_type(s: &[u8], pos: &mut usize, types: &[FuncType]) -> Result<(u32, u32
 
 /// A memory instruction's alignment and offset. Alignment is only a hint, so it is only checked.
 #[total]
-fn memarg(s: &[u8], pos: &mut usize, most: u32) -> Result<u32, u8> {
+fn memarg(s: &[u8], pos: &mut usize, most: u32) -> Result<u32, u8>
+    ensures stays { pos.old ≤ pos.new }
+{
     let Some(align) = u32_leb(s, pos) else { return Err(MALFORMED) };
     if align > most {
         return Err(INVALID);
@@ -81,6 +85,207 @@ fn natural(op: u8) -> u32 {
 pub fn is_numeric(op: u8) -> bool {
     (op >= 0x45 && op <= 0x5a) || (op >= 0x67 && op <= 0x8a) || op == 0xa7 || op == 0xac || op == 0xad
         || (op >= 0xc0 && op <= 0xc4)
+}
+
+/// What a function's instructions may refer to.
+#[derive(Clone, Copy)]
+struct Context {
+    all_locals: usize,
+    funcs: usize,
+    nglobals: usize,
+    has_table: bool,
+    has_memory: bool,
+}
+
+/// The instructions so far, and the blocks that are open, by the index of their first instruction.
+#[derive(Drop)]
+struct Builder {
+    code: Vec<Ins>,
+    targets: Vec<u32>,
+    open: Vec<usize>,
+    ended: bool,
+}
+
+/// One instruction, whose opcode `op` was just read.
+#[total]
+fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &mut Builder) -> Result<(), u8>
+    ensures stays { pos.old ≤ pos.new }
+{
+    if is_numeric(op) || op == 0x00 || op == 0x01 || op == 0x0f || op == 0x1a || op == 0x1b {
+        b.code.push(ins(op));
+    } else if op == 0x02 || op == 0x03 || op == 0x04 {
+        let (np, nr) = block_type(s, pos, &m.types)?;
+        let here = b.code.len();
+        let x = if op == 0x03 { here } else { 0 };
+        b.code.push(Ins { op, a: np, b: nr, x, v: 0 });
+        b.open.push(here);
+    } else if op == 0x05 {
+        let Some(&o) = b.open.last() else { return Err(MALFORMED) };
+        if o >= b.code.len() || b.code[o].op != 0x04 || b.code[o].v != 0 {
+            return Err(MALFORMED);
+        }
+        let here = b.code.len();
+        b.code[o].v = (here + 1) as u64;
+        b.code.push(ins(0x05));
+    } else if op == 0x0b {
+        let here = b.code.len();
+        match b.open.pop() {
+            None => {
+                b.code.push(Ins { op, a: 1, b: 0, x: 0, v: 0 });
+                b.ended = true;
+            }
+            Some(o) => {
+                b.code.push(ins(op));
+                if o >= b.code.len() {
+                    return Err(MALFORMED);
+                }
+                let opener = b.code[o];
+                if opener.op != 0x03 {
+                    b.code[o].x = here;
+                }
+                if opener.op == 0x04 {
+                    if opener.v == 0 {
+                        b.code[o].v = here as u64;
+                    } else {
+                        let e = opener.v as usize;
+                        if e == 0 || e > b.code.len() {
+                            return Err(MALFORMED);
+                        }
+                        b.code[e - 1].x = here;
+                    }
+                }
+            }
+        }
+    } else if op == 0x0c || op == 0x0d {
+        let Some(d) = u32_leb(s, pos) else { return Err(MALFORMED) };
+        if d as usize > b.open.len() {
+            return Err(INVALID);
+        }
+        b.code.push(Ins { op, a: d, b: 0, x: 0, v: 0 });
+    } else if op == 0x0e {
+        let Some(n) = u32_leb(s, pos) else { return Err(MALFORMED) };
+        if *pos > s.len() || n as usize > s.len() - *pos {
+            return Err(MALFORMED);
+        }
+        let start = b.targets.len();
+        for _ in 0..n {
+            let Some(d) = u32_leb(s, pos) else { return Err(MALFORMED) };
+            if d as usize > b.open.len() {
+                return Err(INVALID);
+            }
+            b.targets.push(d);
+        }
+        let Some(d) = u32_leb(s, pos) else { return Err(MALFORMED) };
+        if d as usize > b.open.len() {
+            return Err(INVALID);
+        }
+        b.targets.push(d);
+        b.code.push(Ins { op, a: n, b: 0, x: start, v: 0 });
+    } else if op == 0x10 {
+        let Some(f) = u32_leb(s, pos) else { return Err(MALFORMED) };
+        if f as usize >= cx.funcs {
+            return Err(INVALID);
+        }
+        b.code.push(Ins { op, a: f, b: 0, x: 0, v: 0 });
+    } else if op == 0x11 {
+        let Some(t) = u32_leb(s, pos) else { return Err(MALFORMED) };
+        let Some(table) = u32_leb(s, pos) else { return Err(MALFORMED) };
+        if t as usize >= m.types.len() || table != 0 || !cx.has_table {
+            return Err(INVALID);
+        }
+        b.code.push(Ins { op, a: t, b: 0, x: 0, v: 0 });
+    } else if op == 0x1c {
+        let Some(n) = u32_leb(s, pos) else { return Err(MALFORMED) };
+        let Some(t) = byte(s, pos) else { return Err(MALFORMED) };
+        if n != 1 {
+            return Err(INVALID);
+        }
+        if t != I32 && t != I64 && t != F32 && t != F64 {
+            return Err(UNSUPPORTED);
+        }
+        b.code.push(ins(0x1b));
+    } else if op == 0x20 || op == 0x21 || op == 0x22 {
+        let Some(i) = u32_leb(s, pos) else { return Err(MALFORMED) };
+        if i as usize >= cx.all_locals {
+            return Err(INVALID);
+        }
+        b.code.push(Ins { op, a: i, b: 0, x: 0, v: 0 });
+    } else if op == 0x23 || op == 0x24 {
+        let Some(i) = u32_leb(s, pos) else { return Err(MALFORMED) };
+        if i as usize >= m.globals.len() {
+            return Err(INVALID);
+        }
+        if op == 0x24 && !m.globals[i as usize].mutable {
+            return Err(INVALID);
+        }
+        b.code.push(Ins { op, a: i, b: 0, x: 0, v: 0 });
+    } else if op >= 0x28 && op <= 0x3e {
+        let offset = memarg(s, pos, natural(op))?;
+        if !cx.has_memory {
+            return Err(INVALID);
+        }
+        b.code.push(Ins { op, a: offset, b: 0, x: 0, v: 0 });
+    } else if op == 0x3f || op == 0x40 {
+        let Some(z) = byte(s, pos) else { return Err(MALFORMED) };
+        if z != 0 {
+            return Err(MALFORMED);
+        }
+        if !cx.has_memory {
+            return Err(INVALID);
+        }
+        b.code.push(ins(op));
+    } else if op == 0x41 {
+        let Some(v) = s32_leb(s, pos) else { return Err(MALFORMED) };
+        b.code.push(Ins { op, a: 0, b: 0, x: 0, v: v as u64 });
+    } else if op == 0x42 {
+        let Some(v) = s64_leb(s, pos) else { return Err(MALFORMED) };
+        b.code.push(Ins { op, a: 0, b: 0, x: 0, v });
+    } else if op == 0x43 || op == 0x44 {
+        let n = if op == 0x43 { 4 } else { 8 };
+        let Some(raw) = bytes(s, pos, n) else { return Err(MALFORMED) };
+        let mut v: u64 = 0;
+        let mut i = raw.len();
+        while i > 0 {
+            i -= 1;
+            v = (v << 8) | (raw[i] as u64);
+        }
+        b.code.push(Ins { op, a: 0, b: 0, x: 0, v });
+    } else if is_float(op) {
+        b.code.push(ins(op));
+    } else if op == 0xfc {
+        let Some(sub) = u32_leb(s, pos) else { return Err(MALFORMED) };
+        if sub < 8 {
+            b.code.push(ins(0xE0 + sub as u8));
+        } else if sub == 10 {
+            let Some(z1) = byte(s, pos) else { return Err(MALFORMED) };
+            let Some(z2) = byte(s, pos) else { return Err(MALFORMED) };
+            if z1 != 0 || z2 != 0 {
+                return Err(MALFORMED);
+            }
+            if !cx.has_memory {
+                return Err(INVALID);
+            }
+            b.code.push(ins(0xF0));
+        } else if sub == 11 {
+            let Some(z) = byte(s, pos) else { return Err(MALFORMED) };
+            if z != 0 {
+                return Err(MALFORMED);
+            }
+            if !cx.has_memory {
+                return Err(INVALID);
+            }
+            b.code.push(ins(0xF1));
+        } else {
+            return Err(UNSUPPORTED);
+        }
+    } else if op >= 0xd0 && op <= 0xd2 {
+        return Err(UNSUPPORTED);
+    } else if op == 0xfd {
+        return Err(UNSUPPORTED);
+    } else {
+        return Err(MALFORMED);
+    }
+    Ok(())
 }
 
 /// Function k of the code section, which the module defines.
@@ -121,191 +326,16 @@ pub fn function(s: &[u8], m: &Module, k: usize) -> Result<Func, u8> {
     let has_table = m.table.is_some();
     let has_memory = m.memory.is_some();
 
-    let mut code: Vec<Ins> = Vec::new();
-    let mut targets: Vec<u32> = Vec::new();
-    // The blocks that are open, by the index of their first instruction.
-    let mut open: Vec<usize> = Vec::new();
-    let mut ended = false;
+    let cx = Context { all_locals, funcs, nglobals, has_table, has_memory };
+    let mut b = Builder { code: Vec::new(), targets: Vec::new(), open: Vec::new(), ended: false };
     while pos < s.len() {
-        if ended {
+        if b.ended {
             return Err(MALFORMED);
         }
         let Some(op) = byte(s, &mut pos) else { return Err(MALFORMED) };
-        if is_numeric(op) || op == 0x00 || op == 0x01 || op == 0x0f || op == 0x1a || op == 0x1b {
-            code.push(ins(op));
-        } else if op == 0x02 || op == 0x03 || op == 0x04 {
-            let (np, nr) = block_type(s, &mut pos, &m.types)?;
-            let here = code.len();
-            let x = if op == 0x03 { here } else { 0 };
-            code.push(Ins { op, a: np, b: nr, x, v: 0 });
-            open.push(here);
-        } else if op == 0x05 {
-            let Some(&o) = open.last() else { return Err(MALFORMED) };
-            if o >= code.len() || code[o].op != 0x04 || code[o].v != 0 {
-                return Err(MALFORMED);
-            }
-            let here = code.len();
-            code[o].v = (here + 1) as u64;
-            code.push(ins(0x05));
-        } else if op == 0x0b {
-            let here = code.len();
-            match open.pop() {
-                None => {
-                    code.push(Ins { op, a: 1, b: 0, x: 0, v: 0 });
-                    ended = true;
-                }
-                Some(o) => {
-                    code.push(ins(op));
-                    if o >= code.len() {
-                        return Err(MALFORMED);
-                    }
-                    let opener = code[o];
-                    if opener.op != 0x03 {
-                        code[o].x = here;
-                    }
-                    if opener.op == 0x04 {
-                        if opener.v == 0 {
-                            code[o].v = here as u64;
-                        } else {
-                            let e = opener.v as usize;
-                            if e == 0 || e > code.len() {
-                                return Err(MALFORMED);
-                            }
-                            code[e - 1].x = here;
-                        }
-                    }
-                }
-            }
-        } else if op == 0x0c || op == 0x0d {
-            let Some(d) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
-            if d as usize > open.len() {
-                return Err(INVALID);
-            }
-            code.push(Ins { op, a: d, b: 0, x: 0, v: 0 });
-        } else if op == 0x0e {
-            let Some(n) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
-            if pos > s.len() || n as usize > s.len() - pos {
-                return Err(MALFORMED);
-            }
-            let start = targets.len();
-            for _ in 0..n {
-                let Some(d) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
-                if d as usize > open.len() {
-                    return Err(INVALID);
-                }
-                targets.push(d);
-            }
-            let Some(d) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
-            if d as usize > open.len() {
-                return Err(INVALID);
-            }
-            targets.push(d);
-            code.push(Ins { op, a: n, b: 0, x: start, v: 0 });
-        } else if op == 0x10 {
-            let Some(f) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
-            if f as usize >= funcs {
-                return Err(INVALID);
-            }
-            code.push(Ins { op, a: f, b: 0, x: 0, v: 0 });
-        } else if op == 0x11 {
-            let Some(t) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
-            let Some(table) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
-            if t as usize >= m.types.len() || table != 0 || !has_table {
-                return Err(INVALID);
-            }
-            code.push(Ins { op, a: t, b: 0, x: 0, v: 0 });
-        } else if op == 0x1c {
-            let Some(n) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
-            let Some(t) = byte(s, &mut pos) else { return Err(MALFORMED) };
-            if n != 1 {
-                return Err(INVALID);
-            }
-            if t != I32 && t != I64 && t != F32 && t != F64 {
-                return Err(UNSUPPORTED);
-            }
-            code.push(ins(0x1b));
-        } else if op == 0x20 || op == 0x21 || op == 0x22 {
-            let Some(i) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
-            if i as usize >= all_locals {
-                return Err(INVALID);
-            }
-            code.push(Ins { op, a: i, b: 0, x: 0, v: 0 });
-        } else if op == 0x23 || op == 0x24 {
-            let Some(i) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
-            if i as usize >= nglobals {
-                return Err(INVALID);
-            }
-            if op == 0x24 && !m.globals[i as usize].mutable {
-                return Err(INVALID);
-            }
-            code.push(Ins { op, a: i, b: 0, x: 0, v: 0 });
-        } else if op >= 0x28 && op <= 0x3e {
-            let offset = memarg(s, &mut pos, natural(op))?;
-            if !has_memory {
-                return Err(INVALID);
-            }
-            code.push(Ins { op, a: offset, b: 0, x: 0, v: 0 });
-        } else if op == 0x3f || op == 0x40 {
-            let Some(z) = byte(s, &mut pos) else { return Err(MALFORMED) };
-            if z != 0 {
-                return Err(MALFORMED);
-            }
-            if !has_memory {
-                return Err(INVALID);
-            }
-            code.push(ins(op));
-        } else if op == 0x41 {
-            let Some(v) = s32_leb(s, &mut pos) else { return Err(MALFORMED) };
-            code.push(Ins { op, a: 0, b: 0, x: 0, v: v as u64 });
-        } else if op == 0x42 {
-            let Some(v) = s64_leb(s, &mut pos) else { return Err(MALFORMED) };
-            code.push(Ins { op, a: 0, b: 0, x: 0, v });
-        } else if op == 0x43 || op == 0x44 {
-            let n = if op == 0x43 { 4 } else { 8 };
-            let Some(raw) = bytes(s, &mut pos, n) else { return Err(MALFORMED) };
-            let mut v: u64 = 0;
-            let mut i = raw.len();
-            while i > 0 {
-                i -= 1;
-                v = (v << 8) | (raw[i] as u64);
-            }
-            code.push(Ins { op, a: 0, b: 0, x: 0, v });
-        } else if is_float(op) {
-            code.push(ins(op));
-        } else if op == 0xfc {
-            let Some(sub) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
-            if sub < 8 {
-                code.push(ins(0xE0 + sub as u8));
-            } else if sub == 10 {
-                let Some(z1) = byte(s, &mut pos) else { return Err(MALFORMED) };
-                let Some(z2) = byte(s, &mut pos) else { return Err(MALFORMED) };
-                if z1 != 0 || z2 != 0 {
-                    return Err(MALFORMED);
-                }
-                if !has_memory {
-                    return Err(INVALID);
-                }
-                code.push(ins(0xF0));
-            } else if sub == 11 {
-                let Some(z) = byte(s, &mut pos) else { return Err(MALFORMED) };
-                if z != 0 {
-                    return Err(MALFORMED);
-                }
-                if !has_memory {
-                    return Err(INVALID);
-                }
-                code.push(ins(0xF1));
-            } else {
-                return Err(UNSUPPORTED);
-            }
-        } else if op >= 0xd0 && op <= 0xd2 {
-            return Err(UNSUPPORTED);
-        } else if op == 0xfd {
-            return Err(UNSUPPORTED);
-        } else {
-            return Err(MALFORMED);
-        }
+        instruction(op, s, &mut pos, m, cx, &mut b)?;
     }
+    let Builder { code, targets, open: _, ended } = b;
     if !ended {
         return Err(MALFORMED);
     }

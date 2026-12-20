@@ -84,7 +84,9 @@ fn lo(v: u64) -> u32 {
 }
 
 #[total]
-fn flag(b: bool) -> u64 {
+fn flag(b: bool) -> u64
+    ensures { result ≤ 1 }
+{
     if b { 1 } else { 0 }
 }
 
@@ -236,7 +238,9 @@ fn numeric(stack: &mut Vec<u64>, op: u8) -> Result<(), u8> {
 
 /// How many bytes a load or store moves.
 #[total]
-fn width(op: u8) -> usize {
+fn width(op: u8) -> usize
+    ensures { (1 ≤ result) × (result ≤ 8) }
+{
     if op == 0x29 || op == 0x37 || op == 0x2b || op == 0x39 { 8 }
     else if op == 0x28 || op == 0x2a || op == 0x38 || op == 0x34 || op == 0x35 || op == 0x36 || op == 0x3e { 4 }
     else if op == 0x2e || op == 0x2f || op == 0x32 || op == 0x33 || op == 0x3b || op == 0x3d { 2 }
@@ -583,7 +587,7 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host) -> Result<bool, u8> 
 /// Calls function f with these arguments, and runs at most `fuel` instructions. On success, gives
 /// the function's results.
 #[total]
-pub fn invoke(inst: &mut Instance, h: &mut Host, f: usize, args: &[u64], fuel: u64) -> Result<Vec<u64>, u8> {
+pub fn invoke(inst: &mut Instance, h: &mut Host, f: usize, values: &[u64], fuel: u64) -> Result<Vec<u64>, u8> {
     let mut m = Machine {
         stack: Vec::new(),
         frames: Vec::new(),
@@ -595,8 +599,8 @@ pub fn invoke(inst: &mut Instance, h: &mut Host, f: usize, args: &[u64], fuel: u
         label_base: 0,
     };
     let mut i = 0;
-    while i < args.len() {
-        push(&mut m.stack, args[i])?;
+    while i < values.len() {
+        push(&mut m.stack, values[i])?;
         i += 1;
     }
     let nimports = inst.module.imports.len();
