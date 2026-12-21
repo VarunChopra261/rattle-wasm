@@ -11,7 +11,7 @@
 //! - call: `a` is the function. call_indirect: `a` is the type.
 //! - local.*, global.*: `a` is the index. Loads and stores: `a` is the offset. Constants: `v`.
 
-use crate::module::{FuncType, Func, Ins, Module, I32, I64, F32, F64, INVALID, MALFORMED, MAX_LOCALS, UNSUPPORTED};
+use crate::module::{FuncType, Func, Ins, Module, I32, I64, F32, F64, INVALID, MALFORMED, MAX_LOCALS, TOO_LARGE, UNSUPPORTED};
 use crate::float::is_float;
 use crate::reader::{byte, bytes, s32_leb, s64_leb, u32_leb};
 
@@ -52,8 +52,9 @@ fn block_type(s: &[u8], pos: &mut usize, types: &[FuncType]) -> Result<(u32, u32
     let ft = &types[k];
     let np = ft.params.len();
     let nr = ft.results.len();
+    // A block's values are moved one by one; more than this is refused (see docs/PROOFS.md).
     if np > 1000 || nr > 1000 {
-        return Err(UNSUPPORTED);
+        return Err(TOO_LARGE);
     }
     Ok((np as u32, nr as u32))
 }
@@ -95,6 +96,8 @@ struct Context {
     nglobals: usize,
     has_table: bool,
     has_memory: bool,
+    /// The data count section's count, if the module has one.
+    data_count: Option<u32>,
 }
 
 /// The instructions so far, and the blocks that are open, by the index of their first instruction.
@@ -258,6 +261,11 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
             b.code.push(ins(0xE0 + sub as u8));
         } else if sub == 8 || sub == 9 {
             let Some(d) = u32_leb(s, pos) else { return Err(MALFORMED) };
+            // Both need the data count section, and a segment that it counts.
+            let Some(nd) = cx.data_count else { return Err(MALFORMED) };
+            if d >= nd {
+                return Err(INVALID);
+            }
             if sub == 8 {
                 let Some(z) = byte(s, pos) else { return Err(MALFORMED) };
                 if z != 0 {
@@ -301,8 +309,9 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
 }
 
 /// Function k of the code section, which the module defines.
+/// It may have at most `budget` instructions, and needs the data count section's count, if any.
 #[total]
-pub fn function(s: &[u8], m: &Module, k: usize) -> Result<Func, u8> {
+pub fn function(s: &[u8], m: &Module, k: usize, budget: usize, data_count: Option<u32>) -> Result<Func, u8> {
     if k >= m.func_types.len() {
         return Err(MALFORMED);
     }
@@ -338,11 +347,14 @@ pub fn function(s: &[u8], m: &Module, k: usize) -> Result<Func, u8> {
     let has_table = m.table.is_some();
     let has_memory = m.memory.is_some();
 
-    let cx = Context { all_locals, funcs, nglobals, has_table, has_memory };
+    let cx = Context { all_locals, funcs, nglobals, has_table, has_memory, data_count };
     let mut b = Builder { code: Vec::new(), targets: Vec::new(), open: Vec::new(), ended: false };
     while pos < s.len() {
         if b.ended {
             return Err(MALFORMED);
+        }
+        if b.code.len() >= budget {
+            return Err(TOO_LARGE);
         }
         let Some(op) = byte(s, &mut pos) else { return Err(MALFORMED) };
         instruction(op, s, &mut pos, m, cx, &mut b)?;

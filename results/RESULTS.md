@@ -1,5 +1,32 @@
 # Results
 
+## On branch `fixes-all`
+
+Made on 2026-12-21 with the verified build `bin/wasm-run-linux-x86_64`, SHA-256
+`8ea20d9d1afbf88af1d102ceda05905aa13136773c0c22db8c131ace31179c9c` (proving again gives the same
+bytes). It builds on `fuel-by-work` below and fixes all five of the testing team's findings:
+
+| Finding | Change |
+|---|---|
+| D1 fuel didn't bound time | fuel charged by work (from `fuel-by-work`) |
+| D2 no module size limit | modules up to 128 MiB and 16,777,216 instructions; past either, `too large` |
+| D3 input copied about 3 times | the input is borrowed from the job, not copied |
+| D4 1,000-value block types refused undocumented | refused as `too large`, and listed in README and PROOFS |
+| D5 malformed binaries loaded | non-UTF-8 custom section names and a missing or wrong data count are `malformed` |
+
+`FUZZ=20000 scripts/test-all.sh out/wasm`:
+
+| Check | Result |
+|---|---|
+| Proof | every goal proved |
+| Testing team's limit checks (`tests/limits/run_limits.py`) | 11 of 11 pass (5 of 11 on `fuel-by-work`, 0 on `b1e539d`); a 512 MiB input peaks at 514 MiB |
+| Official tests | 20,369 passed, 0 failed, 884 out of scope (as before) |
+| Malformed binaries in `binary`, `custom` and the `utf8-` files | 645 refused, 0 accepted (182 accepted before) |
+| Attacks | 39 of 39 contained; the oversized-module case now uses 129 MiB, past the new limit |
+| Against Wasmtime (seed 1) | 20,000 of 20,000 agree, 44,816 calls |
+| Damaged modules (seed 1) | 20,000, no failures |
+| Sample plugins | right output; SHA-256 of 10 MB in 5.9 s |
+
 ## On branch `fuel-by-work`
 
 Made on 2026-12-20 after the testing team's stress test, with the verified build

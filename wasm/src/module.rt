@@ -25,10 +25,13 @@ pub const TOO_LARGE: u8 = 5;
 pub const MAX_LOCALS: usize = 50_000;
 pub const MAX_TABLE: usize = 1 << 20;
 
-/// The largest module accepted, in bytes. Decoding takes memory in proportion to a module's size
-/// (about 33 bytes per byte at worst), so this bounds what a module can make the runner allocate
-/// before a single instruction runs.
-pub const MAX_MODULE: usize = 8 << 20;
+/// The largest module accepted, in bytes. Apart from its instructions (bounded below), decoding
+/// takes a few bytes of the host's memory per byte of the module at most.
+pub const MAX_MODULE: usize = 128 << 20;
+
+/// The most instructions a module's functions may have between them. Each takes 32 bytes once
+/// decoded, so this bounds the code to 512 MiB of the host's memory.
+pub const MAX_INSTRUCTIONS: usize = 1 << 24;
 
 /// An element segment's null reference.
 pub const NULL_ITEM: u32 = u32::MAX;
@@ -511,8 +514,9 @@ fn element_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
 
 /// Section 10.
 #[total]
-fn code_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+fn code_section(s: &[u8], m: &mut Module, data_count: Option<u32>) -> Result<(), u8> {
     let mut pos = 0;
+    let mut left = MAX_INSTRUCTIONS;
     let n = count(s, &mut pos)?;
     if n != m.func_types.len() {
         return Err(MALFORMED);
@@ -520,7 +524,12 @@ fn code_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
     for k in 0..n {
         let Some(size) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
         let Some(body) = bytes(s, &mut pos, size as usize) else { return Err(MALFORMED) };
-        let f = compile::function(body, m, k)?;
+        let f = compile::function(body, m, k, left, data_count)?;
+        let n = f.code.len();
+        if n > left {
+            return Err(TOO_LARGE);
+        }
+        left -= n;
         m.funcs.push(f);
     }
     if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
@@ -599,6 +608,7 @@ pub fn decode(b: &[u8]) -> Result<Module, u8> {
     let mut pos: usize = 8;
     let mut last: u8 = 0;
     let mut saw_code = false;
+    let mut data_count: Option<u32> = None;
     while pos < b.len() {
         let Some(id) = byte(b, &mut pos) else { return Err(MALFORMED) };
         let Some(size) = u32_leb(b, &mut pos) else { return Err(MALFORMED) };
@@ -615,7 +625,8 @@ pub fn decode(b: &[u8]) -> Result<Module, u8> {
         }
         if id == 0 {
             let mut p = 0;
-            if name(s, &mut p).is_none() {
+            let Some(nm) = name(s, &mut p) else { return Err(MALFORMED) };
+            if core::str::from_utf8(nm).is_err() {
                 return Err(MALFORMED);
             }
         } else if id == 1 {
@@ -645,15 +656,23 @@ pub fn decode(b: &[u8]) -> Result<Module, u8> {
         } else if id == 9 {
             element_section(s, &mut m)?;
         } else if id == 10 {
-            code_section(s, &mut m)?;
+            code_section(s, &mut m, data_count)?;
             saw_code = true;
         } else if id == 11 {
             data_section(s, &mut m)?;
         } else {
             let mut p = 0;
-            if u32_leb(s, &mut p).is_none() || p != s.len() {
+            let Some(c) = u32_leb(s, &mut p) else { return Err(MALFORMED) };
+            if p != s.len() {
                 return Err(MALFORMED);
             }
+            data_count = Some(c);
+        }
+    }
+    // The data count section, where there is one, must count the data section's segments.
+    if let Some(c) = data_count {
+        if c as usize != m.datas.len() {
+            return Err(MALFORMED);
         }
     }
     if !saw_code && !m.func_types.is_empty() {

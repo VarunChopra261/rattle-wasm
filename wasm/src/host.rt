@@ -27,8 +27,9 @@ pub const SPECTEST_PRINT: u8 = 6;
 pub const MAX_OUTPUT: usize = 1 << 26;
 
 #[derive(Drop)]
-pub struct Host {
-    pub input: Vec<u8>,
+pub struct Host<'a> {
+    /// The plugin's input, borrowed from the job rather than copied.
+    pub input: &'a [u8],
     pub out: Vec<u8>,
     /// Whether a plugin's prints reach the output.
     pub echo: bool,
@@ -87,7 +88,7 @@ fn lo(v: Option<u64>) -> Result<u32, u8> {
 }
 
 #[total]
-fn room(h: &Host, n: usize) -> Result<(), u8> {
+fn room(h: &Host<'_>, n: usize) -> Result<(), u8> {
     if h.out.len() > MAX_OUTPUT || n > MAX_OUTPUT - h.out.len() {
         return Err(OUTPUT_LIMIT);
     }
@@ -96,7 +97,7 @@ fn room(h: &Host, n: usize) -> Result<(), u8> {
 
 /// Calls host function `id`, whose `np` arguments are on the stack, and leaves its result there.
 #[total]
-pub fn call(h: &mut Host, mem: &mut Memory, id: u8, np: usize, stack: &mut Vec<u64>, fuel: &mut u64) -> Result<(), u8>
+pub fn call(h: &mut Host<'_>, mem: &mut Memory, id: u8, np: usize, stack: &mut Vec<u64>, fuel: &mut u64) -> Result<(), u8>
     ensures input { h.new.input ≡ h.old.input }
     ensures fuel { fuel.new ≤ fuel.old }
 {

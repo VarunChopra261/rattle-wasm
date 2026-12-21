@@ -140,4 +140,4 @@ abbrev pub job-invoke : given.job-invoke-given
 job-invoke = record { loop-job = λ _. ⊤; loop-i = λ _. ⊤; loop-i-measure = λ now. length now.results - now.i }
 
 abbrev pub job-run : given.job-run-given
-job-run = record { loop-i = λ _. ⊤; loop-i-measure = λ now. length now.input - now.i; loop-job = λ _. ⊤ }
+job-run = record { loop-job = λ _. ⊤ }

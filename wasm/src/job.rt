@@ -105,7 +105,7 @@ fn push_value(out: &mut Vec<u8>, t: u8, v: u64) {
 
 /// One call of an export. Gives false if the job is malformed.
 #[total]
-fn invoke(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host) -> bool {
+fn invoke(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) -> bool {
     let Some(len) = u32_le(job, pos) else { return false };
     let Some(name) = bytes(job, pos, len as usize) else { return false };
     let Some(argc) = u32_le(job, pos) else { return false };
@@ -214,13 +214,7 @@ pub fn run(job: &[u8]) -> Vec<u8> {
             return out;
         }
     };
-    let mut copy = Vec::new();
-    let mut i = 0;
-    while i < input.len() {
-        copy.push(input[i]);
-        i += 1;
-    }
-    let mut h = Host { input: copy, out, echo: flags & 1 != 0 };
+    let mut h = Host { input, out, echo: flags & 1 != 0 };
     if let Some(f) = start {
         if let Err(code) = exec::invoke(&mut inst, &mut h, f, &[], start_fuel) {
             push_str(&mut h.out, b"module: ");

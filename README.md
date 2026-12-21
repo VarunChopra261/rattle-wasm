@@ -67,14 +67,20 @@ threads, exceptions, tail calls, 64-bit memories, and imports from other modules
 them is refused with `unsupported feature`. The runner doesn't validate types ahead of time: it checks
 at run time whatever it relies on, so an invalid module traps or misbehaves inside its box.
 
+Limits: modules up to 128 MiB with up to 16,777,216 instructions in all, up to 50,000 locals per
+function, and blocks that take or give up to 1,000 values each; a module past any of them is refused
+with `too large` or `unsupported feature`. The full list, with the run-time limits, is in
+[docs/PROOFS.md](docs/PROOFS.md).
+
 ## Tests
 
 | Test | Result |
 |---|---|
 | WebAssembly's official tests, for the supported features | 20,369 pass, 0 fail |
 | Random valid modules, compared with Wasmtime | 20,000 modules, all agree |
-| Attack plugins that try to get out | 33 of 33 contained |
-| Damaged and random modules | 50,000, no crash or hang |
+| Attack plugins that try to get out | 39 of 39 contained |
+| The testing team's limit checks (fuel, sizes, malformed binaries, input memory) | 11 of 11 pass |
+| Damaged and random modules | 20,000 (50,000 on the first build), no crash or hang |
 
 [results/RESULTS.md](results/RESULTS.md) has the numbers and how to rerun each.
 

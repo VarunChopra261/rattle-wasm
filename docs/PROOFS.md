@@ -88,7 +88,13 @@ unit; the testing team measured up to 6 ms per unit that way.
 | Calls in progress | 20,000 | trap `call stack exhausted` |
 | Values on the stack | 1,048,576 | trap `value stack exhausted` (or `call stack exhausted` on a call) |
 | Output | 64 MiB | trap `output limit reached` |
-| Module size | 8 MiB | module refused (`too large`) |
+| Module size | 128 MiB | module refused (`too large`) |
+| Instructions in all of a module's functions | 16,777,216 | module refused (`too large`) |
 | Locals per function | 50,000 | module refused |
-| Parameters or results of a block (`block`, `loop`, `if`) whose type names a function type | 1,000 each | module refused (`unsupported`) |
+| Parameters or results of a block (`block`, `loop`, `if`) whose type names a function type | 1,000 each | module refused (`too large`) |
 | Table size | 1,048,576 | module refused |
+
+The decoder also refuses as `malformed` a custom section whose name isn't UTF-8, and a data count
+section that doesn't match the data section, or is missing where `memory.init` or `data.drop` is used,
+as the spec asks. The plugin's input is borrowed from the job rather than copied, so a job takes about
+its own size in memory plus what the plugin uses.

@@ -481,7 +481,7 @@ fn same_type(module: &Module, a: usize, b: usize) -> bool {
 
 /// Calls function f, imported or defined.
 #[total]
-fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host, f: usize, fuel: &mut u64) -> Result<(), u8>
+fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, f: usize, fuel: &mut u64) -> Result<(), u8>
     ensures fuel { fuel.new ≤ fuel.old }
     ensures code { inst.new.module ≡ inst.old.module }
     ensures table { inst.new.table ≡ inst.old.table }
@@ -501,7 +501,7 @@ fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host, f: usize, fuel: &mut
 
 /// One instruction. Gives true when the outermost call has returned.
 #[total]
-fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host, fuel: &mut u64) -> Result<bool, u8>
+fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) -> Result<bool, u8>
     ensures fuel { fuel.new ≤ fuel.old }
     ensures code { inst.new.module ≡ inst.old.module }
     ensures table { inst.new.table ≡ inst.old.table }
@@ -681,7 +681,7 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host, fuel: &mut u64) -> R
 /// Calls function f with these arguments, and runs at most `fuel` instructions. On success, gives
 /// the function's results.
 #[total]
-pub fn invoke(inst: &mut Instance, h: &mut Host, f: usize, values: &[u64], fuel: u64) -> Result<Vec<u64>, u8>
+pub fn invoke(inst: &mut Instance, h: &mut Host<'_>, f: usize, values: &[u64], fuel: u64) -> Result<Vec<u64>, u8>
     ensures code { inst.new.module ≡ inst.old.module }
     ensures table { inst.new.table ≡ inst.old.table }
     ensures input { h.new.input ≡ h.old.input }

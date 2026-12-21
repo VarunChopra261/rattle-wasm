@@ -223,7 +223,7 @@ def main():
         ok = got == "trap: out of fuel" and took < TIME_LIMIT
         failures += not ok
         print(f"{'pass' if ok else 'FAIL'}  {name:24} {what}: {got} after {took:.2f} s")
-    body = bytes([1]) + b"x" + bytes(9 << 20)  # a custom section named "x", 9 MiB of zeros
+    body = bytes([1]) + b"x" + bytes(129 << 20)  # a custom section named "x", 129 MiB of zeros
     n, size = len(body), b""
     while True:
         size += bytes([(n & 0x7f) | (0x80 if n > 0x7f else 0)])
@@ -234,7 +234,7 @@ def main():
     rc, lines, _ = run(runner, big, [("invoke", "go", [], 1000)])
     ok = rc == 0 and lines[:1] == ["module: error: too large"]
     failures += not ok
-    print(f"{'pass' if ok else 'FAIL'}  {'module-9-MiB':24} a 9 MiB module: {lines[0] if lines else ''}")
+    print(f"{'pass' if ok else 'FAIL'}  {'module-129-MiB':24} a 129 MiB module, over the 128 MiB limit: {lines[0] if lines else ''}")
     total = len(ATTACKS) + len(RAW) + len(TIMED) + 1
     print(f"{total - failures} of {total} attacks contained as expected")
     return 1 if failures else 0
