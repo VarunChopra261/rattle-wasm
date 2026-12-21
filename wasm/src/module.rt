@@ -25,8 +25,9 @@ pub const TOO_LARGE: u8 = 5;
 pub const MAX_LOCALS: usize = 50_000;
 pub const MAX_TABLE: usize = 1 << 20;
 
-/// The largest module accepted, in bytes. Apart from its instructions (bounded below), decoding
-/// takes a few bytes of the host's memory per byte of the module at most.
+/// The largest module accepted by default, in bytes; a job may set another limit. Apart from its
+/// instructions (bounded below, whatever the limit), decoding takes a few bytes of the host's memory
+/// per byte of the module at most.
 pub const MAX_MODULE: usize = 128 << 20;
 
 /// The most instructions a module's functions may have between them. Each takes 32 bytes once
@@ -582,7 +583,7 @@ fn rank(id: u8) -> u8 {
 
 /// Decodes a module from its binary form.
 #[total]
-pub fn decode(b: &[u8]) -> Result<Module, u8> {
+pub fn decode(b: &[u8], max_module: usize) -> Result<Module, u8> {
     let mut m = Module {
         types: Vec::new(),
         imports: Vec::new(),
@@ -596,7 +597,7 @@ pub fn decode(b: &[u8]) -> Result<Module, u8> {
         elems: Vec::new(),
         datas: Vec::new(),
     };
-    if b.len() > MAX_MODULE {
+    if b.len() > max_module {
         return Err(TOO_LARGE);
     }
     if b.len() < 8 || b[0] != 0 || b[1] != 0x61 || b[2] != 0x73 || b[3] != 0x6d {

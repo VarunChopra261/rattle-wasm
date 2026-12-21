@@ -19,6 +19,20 @@ scripts/build-unproved.sh wasm wasm out/wasm-dev   # a quick build that checks n
 `bin/wasm-run-linux-x86_64` is `out/wasm` from such a build. The build is reproducible: proving again
 gives the same bytes (SHA-256 in `results/RESULTS.md`).
 
+## The proof check
+
+`scripts/check-proof.sh` proves again, compares the verified executable with `bin/` and runs the limit
+checks. `scripts/get-toolchain.sh PARTS_DIR DEST` unpacks the built toolchain from its two parts after
+checking their SHA-256 (`toolchain/README.md`). The `Dockerfile` does both in a clean Ubuntu 24.04:
+
+```sh
+cp /path/to/rattle-toolchain.tar.gz.part-0* toolchain/
+docker build -t rattle-wasm-check . && docker run --rm rattle-wasm-check
+```
+
+`.github/workflows/proof.yml` runs the same check on GitHub, with the parts taken from the repository's
+release `rattle-toolchain-3237c14`.
+
 ## Layout
 
 | Path | What it holds |

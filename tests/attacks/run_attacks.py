@@ -235,7 +235,18 @@ def main():
     ok = rc == 0 and lines[:1] == ["module: error: too large"]
     failures += not ok
     print(f"{'pass' if ok else 'FAIL'}  {'module-129-MiB':24} a 129 MiB module, over the 128 MiB limit: {lines[0] if lines else ''}")
-    total = len(ATTACKS) + len(RAW) + len(TIMED) + 1
+    # The host may move the limit: up, so that the same module loads, or down, so that a small one doesn't.
+    for name, what, module, limit, want in [
+            ("module-limit-raised", "the same module with the limit raised to 256 MiB", big, 256 << 20, "module: ok"),
+            ("module-limit-lowered", "a 2 KiB module with the limit lowered to 1 KiB", big[:8] + bytes([0, 0x82, 0x10, 1]) + b"x" + bytes(2048), 1024,
+             "module: error: too large")]:
+        r = subprocess.run([runner], input=w.job(module, [("invoke", "go", [], 1000)], echo=False, max_module=limit),
+                           capture_output=True, timeout=120)
+        lines = r.stdout.decode(errors="replace").splitlines()
+        ok = r.returncode == 0 and lines[:1] == [want]
+        failures += not ok
+        print(f"{'pass' if ok else 'FAIL'}  {name:24} {what}: {lines[0] if lines else ''}")
+    total = len(ATTACKS) + len(RAW) + len(TIMED) + 3
     print(f"{total - failures} of {total} attacks contained as expected")
     return 1 if failures else 0
 

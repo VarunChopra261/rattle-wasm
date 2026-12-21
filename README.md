@@ -35,13 +35,16 @@ what is only tested.
 You need Linux on x86-64 and Python 3. `bin/wasm-run-linux-x86_64` is the verified build.
 
 ```sh
-tools/wasm-run PLUGIN.wasm [--call NAME] [ARG ...] [--fuel N] [--pages N] < input
+tools/wasm-run PLUGIN.wasm [--call NAME] [ARG ...] [--fuel N] [--pages N] [--timeout SECONDS] [--max-module-mib N] < input
 ```
 
 The plugin's input comes from standard input. `--call` names the exported function (default `run`),
 each `ARG` is a number or `TYPE:VALUE` (`i64:5`, `f64:2.5`), `--fuel` limits the work a call may do (default
-10 billion units: one per instruction, plus one per 64 bytes that an instruction or host call moves,
-fills or zeroes; see `docs/PROOFS.md`), and `--pages` limits memory in 64 KiB pages (default 4096, 256 MiB).
+3 billion units, about 30 seconds at worst: one per instruction, plus one per 64 bytes that an
+instruction or host call moves, fills or zeroes; see `docs/PROOFS.md`), and `--pages` limits memory in
+64 KiB pages (default 4096, 256 MiB). `--timeout` stops the run after so many seconds whatever the fuel
+(default 60, 0 for none); it is a backstop kept by the Python script, outside what is proved.
+`--max-module-mib` changes the runner's limit on a module's size (default 128).
 
 A plugin may import these functions from `env`:
 
@@ -67,7 +70,7 @@ threads, exceptions, tail calls, 64-bit memories, and imports from other modules
 them is refused with `unsupported feature`. The runner doesn't validate types ahead of time: it checks
 at run time whatever it relies on, so an invalid module traps or misbehaves inside its box.
 
-Limits: modules up to 128 MiB with up to 16,777,216 instructions in all, up to 50,000 locals per
+Limits: modules up to 128 MiB (the host may set another limit) with up to 16,777,216 instructions in all, up to 50,000 locals per
 function, and blocks that take or give up to 1,000 values each; a module past any of them is refused
 with `too large` or `unsupported feature`. The full list, with the run-time limits, is in
 [docs/PROOFS.md](docs/PROOFS.md).
@@ -78,11 +81,16 @@ with `too large` or `unsupported feature`. The full list, with the run-time limi
 |---|---|
 | WebAssembly's official tests, for the supported features | 20,369 pass, 0 fail |
 | Random valid modules, compared with Wasmtime | 20,000 modules, all agree |
-| Attack plugins that try to get out | 39 of 39 contained |
+| Attack plugins that try to get out | 41 of 41 contained |
 | The testing team's limit checks (fuel, sizes, malformed binaries, input memory) | 11 of 11 pass |
 | Damaged and random modules | 20,000 (50,000 on the first build), no crash or hang |
 
 [results/RESULTS.md](results/RESULTS.md) has the numbers and how to rerun each.
+
+The proof check (`scripts/check-proof.sh`) proves the runner again, checks that the result is byte for
+byte `bin/wasm-run-linux-x86_64` (SHA-256 in `bin/SHA256SUMS`), and runs the limit checks. GitHub runs
+it on every pull request and push to main (`.github/workflows/proof.yml`), and the `Dockerfile` runs it
+anywhere; both need the built Rattle toolchain described in [toolchain/README.md](toolchain/README.md).
 
 ## Build it
 

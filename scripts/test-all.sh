@@ -17,3 +17,13 @@ printf 'hello\n' | tools/wasm-run plugins/sha256.wasm --runner "$runner" | grep 
 printf 'one two\nthree\n' | tools/wasm-run plugins/wordcount.wasm --runner "$runner" | tr '\n' ' ' | grep -q 'lines 2 words 3 bytes 14'
 tools/wasm-run plugins/hello.wasm --runner "$runner" --call add 40 2 < /dev/null | grep -q '=> i32:42'
 echo "all sample plugins give the expected output"
+echo "== time limit"
+loop=$(mktemp)
+printf '(module (func (export "run") (loop (br 0))))' | wasm-tools parse -o "$loop"
+said=$(tools/wasm-run "$loop" --runner "$runner" --fuel 1000000000000 --timeout 2 < /dev/null 2>&1 || true)
+if [ "$said" = "trap: timed out after 2 s" ]; then
+  echo "a plugin that loops past its time is stopped at the timeout"
+else
+  echo "FAIL: the timeout didn't stop a looping plugin"; exit 1
+fi
+rm -f "$loop"

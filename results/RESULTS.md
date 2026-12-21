@@ -1,5 +1,24 @@
 # Results
 
+## On branch `proof-check`
+
+Made on 2026-12-21 with the verified build `bin/wasm-run-linux-x86_64`, SHA-256
+`ff31f7b3263d741060c1a1084a8c144068f833248ea3267374cc6294d0288f36`. It adds to `fixes-all` below: a
+job may set its own limit on a module's size (128 MiB by default), `tools/wasm-run` gives 3 billion
+units of fuel by default (10 billion before) and stops a run after 60 seconds, and a proof check
+(`scripts/check-proof.sh`) that GitHub and the `Dockerfile` run.
+
+| Check | Result |
+|---|---|
+| Proof check from a freshly unpacked toolchain in another folder | proved; byte for byte `bin/`; 11 of 11 limit checks |
+| The same in Docker (`ubuntu:24.04`) | the same |
+| Official tests | 20,369 passed, 0 failed, 884 out of scope (as before) |
+| Attacks | 41 of 41 contained, 2 of them new: a module limit raised to 256 MiB lets a 129 MiB module load, and one lowered to 1 KiB refuses a 2 KiB module |
+| Limit checks | 11 of 11 |
+| Against Wasmtime (seed 1) | 20,000 of 20,000 agree, 44,816 calls |
+| Damaged modules (seed 1) | 20,000, no failures |
+| Time limit | a plugin that loops with 10^12 fuel is stopped after 2 s with `--timeout 2` |
+
 ## On branch `fixes-all`
 
 Made on 2026-12-21 with the verified build `bin/wasm-run-linux-x86_64`, SHA-256

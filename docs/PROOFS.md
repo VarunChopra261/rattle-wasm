@@ -83,12 +83,13 @@ unit; the testing team measured up to 6 ms per unit that way.
 
 | Limit | Value | When it is hit |
 |---|---|---|
-| Fuel | per call, set by the host (`--fuel`) | trap `out of fuel` |
+| Fuel | per call, set by the host (`--fuel`, default 3 billion) | trap `out of fuel` |
+| Time | `tools/wasm-run --timeout`, default 60 s; kept by the Python script, not proved | `trap: timed out` |
 | Memory | the module's maximum, or the host's cap in pages (`--pages`), whichever is less | `memory.grow` gives -1 |
 | Calls in progress | 20,000 | trap `call stack exhausted` |
 | Values on the stack | 1,048,576 | trap `value stack exhausted` (or `call stack exhausted` on a call) |
 | Output | 64 MiB | trap `output limit reached` |
-| Module size | 128 MiB | module refused (`too large`) |
+| Module size | 128 MiB by default; the job may set another (`--max-module-mib`) | module refused (`too large`) |
 | Instructions in all of a module's functions | 16,777,216 | module refused (`too large`) |
 | Locals per function | 50,000 | module refused |
 | Parameters or results of a block (`block`, `loop`, `if`) whose type names a function type | 1,000 each | module refused (`too large`) |
