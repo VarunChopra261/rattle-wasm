@@ -5,7 +5,7 @@
 //!
 //! The format, with numbers little-endian: `WJOB`, a u32 length and the module's bytes, a u32 length
 //! and the input's bytes, a u32 cap on memory in pages, a u8 of flags (1: let the plugin's prints
-//! through; 2: a module size limit follows), a u64 of fuel for the start function, with flag 2 a u32
+//! through; 2: a module size limit follows; any other bit makes the job bad), a u64 of fuel for the start function, with flag 2 a u32
 //! limit on the module's size in bytes (otherwise `module::MAX_MODULE`, 128 MiB), a u32 count of
 //! calls, and then each call:
 //! a u8 kind (1: call an export, 2: read an exported global), a u32 length and the export's name,
@@ -198,6 +198,10 @@ pub fn run(job: &[u8]) -> Vec<u8> {
     let Some(cap) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
     let Some(flags) = byte(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
     let Some(start_fuel) = u64_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
+    if flags & !3 != 0 {
+        push_str(&mut out, b"error: bad job\n");
+        return out;
+    }
     let mut max_module = module::MAX_MODULE;
     if flags & 2 != 0 {
         let Some(limit) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };

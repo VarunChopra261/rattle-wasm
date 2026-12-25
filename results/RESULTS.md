@@ -2,22 +2,26 @@
 
 ## On branch `proof-check`
 
-Made on 2026-12-21 with the verified build `bin/wasm-run-linux-x86_64`, SHA-256
-`ff31f7b3263d741060c1a1084a8c144068f833248ea3267374cc6294d0288f36`. It adds to `fixes-all` below: a
+Made on 2026-12-25 with the verified build `bin/wasm-run-linux-x86_64`, SHA-256
+`6e2cbd944e00429076fe2f83e6a66fa35af376021699a1552b9f0c7edaeace64`. It adds to `fixes-all` below: a
 job may set its own limit on a module's size (128 MiB by default), `tools/wasm-run` gives 3 billion
 units of fuel by default (10 billion before) and stops a run after 60 seconds, and a proof check
-(`scripts/check-proof.sh`) that GitHub and the `Dockerfile` run.
+(`scripts/check-proof.sh`) that GitHub and the `Dockerfile` run. After review it also refuses a job
+with an unknown flag, gives the start function the same fuel as the call, refuses out-of-range options
+with a message, and keeps the toolchain's parts out of the Docker image (4.3 GB, was 5.8 GB).
 
 | Check | Result |
 |---|---|
 | Proof check from a freshly unpacked toolchain in another folder | proved; byte for byte `bin/`; 11 of 11 limit checks |
 | The same in Docker (`ubuntu:24.04`) | the same |
+| The same on GitHub, with the toolchain from the release | passed (on the commit before the review fixes too) |
 | Official tests | 20,369 passed, 0 failed, 884 out of scope (as before) |
-| Attacks | 41 of 41 contained, 2 of them new: a module limit raised to 256 MiB lets a 129 MiB module load, and one lowered to 1 KiB refuses a 2 KiB module |
+| Attacks | 42 of 42 contained, 3 of them new: a module limit raised to 256 MiB lets a 129 MiB module load, one lowered to 1 KiB refuses a 2 KiB module, and a job with an unknown flag is refused |
 | Limit checks | 11 of 11 |
 | Against Wasmtime (seed 1) | 20,000 of 20,000 agree, 44,816 calls |
 | Damaged modules (seed 1) | 20,000, no failures |
 | Time limit | a plugin that loops with 10^12 fuel is stopped after 2 s with `--timeout 2` |
+| `tools/wasm-run` options | a start function that loops runs out of `--fuel 1000` at once; a negative timeout, fuel past 2^64 - 1, negative pages and a word for a number are refused with a message |
 
 ## On branch `fixes-all`
 

@@ -43,7 +43,9 @@ each `ARG` is a number or `TYPE:VALUE` (`i64:5`, `f64:2.5`), `--fuel` limits the
 3 billion units, about 30 seconds at worst: one per instruction, plus one per 64 bytes that an
 instruction or host call moves, fills or zeroes; see `docs/PROOFS.md`), and `--pages` limits memory in
 64 KiB pages (default 4096, 256 MiB). `--timeout` stops the run after so many seconds whatever the fuel
-(default 60, 0 for none); it is a backstop kept by the Python script, outside what is proved.
+(default 60, 0 for none); it is a backstop kept by the Python script, outside what is proved, and
+since the runner writes its output only when the job ends, a run that it stops prints nothing else. The
+module's start function gets the same fuel as the call.
 `--max-module-mib` changes the runner's limit on a module's size (default 128).
 
 A plugin may import these functions from `env`:
@@ -81,7 +83,7 @@ with `too large` or `unsupported feature`. The full list, with the run-time limi
 |---|---|
 | WebAssembly's official tests, for the supported features | 20,369 pass, 0 fail |
 | Random valid modules, compared with Wasmtime | 20,000 modules, all agree |
-| Attack plugins that try to get out | 41 of 41 contained |
+| Attack plugins that try to get out | 42 of 42 contained |
 | The testing team's limit checks (fuel, sizes, malformed binaries, input memory) | 11 of 11 pass |
 | Damaged and random modules | 20,000 (50,000 on the first build), no crash or hang |
 

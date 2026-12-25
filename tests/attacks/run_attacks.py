@@ -246,7 +246,16 @@ def main():
         ok = r.returncode == 0 and lines[:1] == [want]
         failures += not ok
         print(f"{'pass' if ok else 'FAIL'}  {name:24} {what}: {lines[0] if lines else ''}")
-    total = len(ATTACKS) + len(RAW) + len(TIMED) + 3
+    # A job with a flag the runner doesn't know is refused, not run with the flag ignored.
+    tiny = b"\0asm\1\0\0\0"
+    job = bytearray(w.job(tiny, [("invoke", "go", [], 1000)], echo=False))
+    job[4 + 4 + len(tiny) + 4 + 4] |= 4  # after the module, the empty input and the cap: the flags
+    r = subprocess.run([runner], input=bytes(job), capture_output=True, timeout=60)
+    lines = r.stdout.decode(errors="replace").splitlines()
+    ok = r.returncode == 0 and lines == ["error: bad job"]
+    failures += not ok
+    print(f"{'pass' if ok else 'FAIL'}  {'job-unknown-flag':24} a job with an unknown flag set: {lines[0] if lines else ''}")
+    total = len(ATTACKS) + len(RAW) + len(TIMED) + 4
     print(f"{total - failures} of {total} attacks contained as expected")
     return 1 if failures else 0
 

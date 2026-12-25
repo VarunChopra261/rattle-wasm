@@ -26,4 +26,20 @@ if [ "$said" = "trap: timed out after 2 s" ]; then
 else
   echo "FAIL: the timeout didn't stop a looping plugin"; exit 1
 fi
-rm -f "$loop"
+startloop=$(mktemp)
+printf '(module (func $s (loop (br 0))) (start $s) (func (export "run")))' | wasm-tools parse -o "$startloop"
+said=$(tools/wasm-run "$startloop" --runner "$runner" --fuel 1000 --timeout 2 < /dev/null 2>&1 || true)
+if [ "$said" = "module: trap: out of fuel" ]; then
+  echo "a start function that loops runs out of the fuel given with --fuel"
+else
+  echo "FAIL: the start function didn't get --fuel's fuel: $said"; exit 1
+fi
+for bad in "--timeout -1" "--fuel 18446744073709551616" "--pages -1" "--fuel lots"; do
+  said=$(tools/wasm-run "$loop" --runner "$runner" $bad < /dev/null 2>&1 || true)
+  case "$said" in
+    wasm-run:*) ;;
+    *) echo "FAIL: $bad wasn't refused with a message: $said"; exit 1 ;;
+  esac
+done
+echo "out-of-range options are refused with a message"
+rm -f "$loop" "$startloop"

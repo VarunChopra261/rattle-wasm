@@ -12,8 +12,10 @@ error, with exit status 2. ARG is a number (an i32), or TYPE:VALUE with TYPE i32
 
 --fuel limits the work a call may do (default 3 billion units: about 30 seconds at worst, and 10 MB
 through the sample SHA-256 plugin needs about 2 billion).
+The module's start function, if it has one, gets the same fuel as the call.
 --timeout stops the runner after so many seconds (default 60; 0 for none), whatever the fuel: a
-backstop that this script keeps, outside what is proved. --max-module-mib raises or lowers the
+backstop that this script keeps, outside what is proved. The runner writes its output only when the
+job ends, so a run stopped by the timeout prints nothing but the timeout. --max-module-mib raises or lowers the
 runner's 128 MiB limit on a module's size.
 """
 import os, struct, subprocess, sys
@@ -63,21 +65,32 @@ def main():
         a = rest[i]
         if a in ("--call", "--fuel", "--pages", "--runner", "--timeout", "--max-module-mib") and i + 1 < len(rest):
             v = rest[i + 1]
-            if a == "--call": call = v
-            elif a == "--fuel": fuel = int(v)
-            elif a == "--pages": pages = int(v)
-            elif a == "--timeout": timeout = float(v)
-            elif a == "--max-module-mib": max_module = int(v) << 20
-            else: runner = v
+            try:
+                if a == "--call": call = v
+                elif a == "--fuel": fuel = int(v)
+                elif a == "--pages": pages = int(v)
+                elif a == "--timeout": timeout = float(v)
+                elif a == "--max-module-mib": max_module = int(v) << 20
+                else: runner = v
+            except ValueError:
+                sys.exit(f"wasm-run: {a} needs a number, not {v!r}")
             i += 2
             continue
         args.append(arg(a))
         i += 1
     module = open(plugin, "rb").read()
     data = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
+    if not 0 <= fuel < 2**64:
+        sys.exit("wasm-run: --fuel must be from 0 to 2^64 - 1")
+    if not 0 <= pages < 2**32:
+        sys.exit("wasm-run: --pages must be from 0 to 2^32 - 1")
+    if not 0 <= timeout < float("inf"):
+        sys.exit("wasm-run: --timeout must be 0 (no limit) or a number of seconds above 0")
     if max_module is not None and not 0 <= max_module < 2**32:
-        sys.exit("wasm-run: --max-module-mib must be below 4096")
-    job = wasmjob.job(module, [("invoke", call, args, fuel)], input_bytes=data, cap=pages, max_module=max_module)
+        sys.exit("wasm-run: --max-module-mib must be from 0 to 4095")
+    # The same fuel goes to the module's start function, if it has one, as to the call.
+    job = wasmjob.job(module, [("invoke", call, args, fuel)], input_bytes=data, cap=pages, max_module=max_module,
+                      start_fuel=fuel)
     try:
         r = subprocess.run([runner], input=job, capture_output=True, timeout=timeout or None)
     except subprocess.TimeoutExpired:
