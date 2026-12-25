@@ -5,10 +5,12 @@
 //!
 //! The format, with numbers little-endian: `WJOB`, a u32 length and the module's bytes, a u32 length
 //! and the input's bytes, a u32 cap on memory in pages, a u8 of flags (1: let the plugin's prints
-//! through), a u64 of fuel for the start function, a u32 count of calls, and then each call:
+//! through; 2: a module size limit follows; any other bit makes the job bad), a u64 of fuel for the start function, with flag 2 a u32
+//! limit on the module's size in bytes (otherwise `module::MAX_MODULE`, 128 MiB), a u32 count of
+//! calls, and then each call:
 //! a u8 kind (1: call an export, 2: read an exported global), a u32 length and the export's name,
 //! and for a call, a u32 count of arguments, each a u8 type (0x7f i32, 0x7e i64) and its u64 bits,
-//! then a u64 of fuel: the most instructions it may run.
+//! then a u64 of fuel: the most work it may do (see docs/PROOFS.md, How fuel is counted).
 //!
 //! The output is text. First a line `module: ok`, or `module: error: ...` or `module: trap: ...`;
 //! then a line for each call: `ok`, followed by each result as ` i32:N` or ` i64:N` (N the bits as an
@@ -196,9 +198,18 @@ pub fn run(job: &[u8]) -> Vec<u8> {
     let Some(cap) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
     let Some(flags) = byte(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
     let Some(start_fuel) = u64_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
+    if flags & !3 != 0 {
+        push_str(&mut out, b"error: bad job\n");
+        return out;
+    }
+    let mut max_module = module::MAX_MODULE;
+    if flags & 2 != 0 {
+        let Some(limit) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
+        max_module = limit as usize;
+    }
     let Some(count) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
 
-    let m = match module::decode(wasm) {
+    let m = match module::decode(wasm, max_module) {
         Ok(m) => m,
         Err(code) => {
             decode_error(&mut out, code);

@@ -3,3 +3,4 @@ tests/spec/testsuite/
 tests/spec/json/
 __pycache__/
 tools/__pycache__/
+/toolchain/rattle-toolchain.tar.gz.part-*

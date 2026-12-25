@@ -1,0 +1,33 @@
+# Copyright 2026 Varun Chopra
+# SPDX-License-Identifier: Apache-2.0
+# Proves the runner again, checks that the verified executable is byte for byte bin/'s, and runs the
+# limit checks on it (scripts/check-proof.sh). The toolchain comes from this repository's release
+# rattle-toolchain-3237c14 and is checked against toolchain/SHA256SUMS (see toolchain/README.md).
+name: proof
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - name: Cache the toolchain's parts
+        id: cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
+        with:
+          path: toolchain/rattle-toolchain.tar.gz.part-*
+          key: rattle-toolchain-${{ hashFiles('toolchain/SHA256SUMS') }}
+      - name: Download the toolchain's parts
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download rattle-toolchain-3237c14 --repo "$GITHUB_REPOSITORY" --pattern 'rattle-toolchain.tar.gz.part-*' --dir toolchain
+      - name: Unpack the toolchain
+        run: scripts/get-toolchain.sh toolchain "$RUNNER_TEMP/rattle-toolchain"
+      - name: Prove, compare with bin/, run the limit checks
+        run: TOOLCHAIN="$RUNNER_TEMP/rattle-toolchain" scripts/check-proof.sh
