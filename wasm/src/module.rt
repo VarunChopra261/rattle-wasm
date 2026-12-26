@@ -72,13 +72,13 @@ fn take_items(memory: &mut usize, n: usize, size: usize) -> Result<(), u8>
 }
 
 /// What a list of `n` bytes takes on the heap, which rounds small blocks up to 16 bytes and others by
-/// at most a quarter, or half a mebibyte.
+/// at most a quarter, or half a mebibyte, and leaves some room between them.
 #[total]
 pub fn block(n: usize) -> usize {
     if n <= 1024 {
         (n + 15) / 16 * 16
     } else {
-        let more = if n / 4 < 524_288 { n / 4 } else { 524_288 };
+        let more = if n / 3 < 524_288 { n / 3 } else { 524_288 };
         n.saturating_add(more)
     }
 }
