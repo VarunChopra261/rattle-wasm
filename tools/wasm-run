@@ -11,15 +11,17 @@ goes to standard output byte for byte, then a line `=> RESULTS` if the call gave
 if the plugin's output didn't end with one). A trap goes to standard error, with exit status 2.
 ARG is a number (an i32), or TYPE:VALUE with TYPE i32, i64, f32 or f64.
 
---fuel limits the work a call may do (default 3 billion units: about 30 seconds at worst, and 10 MB
-through the sample SHA-256 plugin needs about 2 billion).
+--fuel limits the work a call may do (default 3 billion units: 15 to 25 seconds in ordinary plugins, and
+10 MB through the sample SHA-256 plugin needs about 1.6 billion). It counts work, not time: how long a
+unit takes depends on the plugin and the machine (docs/PROOFS.md, How long a unit takes).
 The module's start function, if it has one, gets the same fuel as the call.
---timeout stops the runner after so many seconds (default 60; 0 for none), whatever the fuel: a
-backstop that this script keeps, outside what is proved. The runner writes its output only when the
+--timeout is the limit on time: it stops the runner after so many seconds (default 60; 0 for none),
+whatever the fuel. This script keeps it, outside what is proved. It also gives the runner that many
+seconds of processor time, a limit that Linux keeps even if this script is killed. The runner writes its output only when the
 job ends, so a run stopped by the timeout prints nothing but the timeout. --max-module-mib raises or lowers the
 runner's 128 MiB limit on a module's size.
 """
-import os, re, struct, subprocess, sys
+import math, os, re, resource, signal, struct, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wasmjob
 
@@ -80,6 +82,25 @@ def split_output(out):
     return "", before.replace(LOADED, b"", 1), status
 
 
+def run(runner, job, timeout):
+    """The runner's output, or None if it ran out of time."""
+    with subprocess.Popen([runner], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
+        try:
+            if timeout:
+                # In place before the runner has its job. The clock is quicker, unless this script is gone.
+                seconds, (_, most) = math.ceil(min(timeout, 2**31)) + 1, resource.getrlimit(resource.RLIMIT_CPU)
+                if most == resource.RLIM_INFINITY or seconds < most:
+                    resource.prlimit(p.pid, resource.RLIMIT_CPU, (seconds, most))
+            out, _ = p.communicate(job, timeout=timeout or None)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            return None
+        except BaseException:
+            p.kill()
+            raise
+    return None if p.returncode == -signal.SIGXCPU else out
+
+
 def main():
     argv, call, fuel, pages, runner, args = sys.argv[1:], "run", 3 * 10**9, 4096, RUNNER, []
     timeout, max_module = 60.0, None
@@ -118,13 +139,12 @@ def main():
     # The same fuel goes to the module's start function, if it has one, as to the call.
     job = wasmjob.job(module, [("invoke", call, args, fuel)], input_bytes=data, cap=pages, max_module=max_module,
                       start_fuel=fuel)
-    try:
-        r = subprocess.run([runner], input=job, capture_output=True, timeout=timeout or None)
-    except subprocess.TimeoutExpired:
+    out = run(runner, job, timeout)
+    if out is None:
         sys.stderr.write(f"trap: timed out after {timeout:g} s\n")
         return 2
     try:
-        module_line, printed, status = split_output(r.stdout)
+        module_line, printed, status = split_output(out)
     except ValueError:
         sys.exit("wasm-run: the runner's answer couldn't be read")
     sys.stdout.buffer.write(printed)

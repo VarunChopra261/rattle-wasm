@@ -7,7 +7,7 @@
 
 use core::num::MaybeNan;
 use core::num::casts::FloatCast;
-use crate::exec::{INVALID_CODE, OVERFLOW};
+use crate::exec::{INVALID_CODE, OVERFLOW, charge};
 
 /// An invalid conversion to an integer: the float was a NaN.
 pub const BAD_CONVERSION: u8 = 14;
@@ -216,19 +216,50 @@ pub fn is_float(op: u8) -> bool {
         || (op >= 0xae && op <= 0xbf) || (op >= 0xE0 && op <= 0xE7)
 }
 
+/// What an instruction costs more when it meets a subnormal number (one closer to zero than floats of
+/// full precision go), which many processors handle tens of times slower than others.
+const SUBNORMAL: u64 = 8;
+
 #[total]
-pub fn run(stack: &mut Vec<u64>, op: u8) -> Result<(), u8> {
+fn is_subnormal32(bits: u64) -> bool {
+    bits & 0x7f80_0000 == 0 && bits & 0x007f_ffff != 0
+}
+
+#[total]
+fn is_subnormal64(bits: u64) -> bool {
+    bits & 0x7ff0_0000_0000_0000 == 0 && bits & 0x000f_ffff_ffff_ffff != 0
+}
+
+#[total]
+pub fn run(stack: &mut Vec<u64>, op: u8, fuel: &mut u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+{
     let two = (op >= 0x5b && op <= 0x66) || (op >= 0x92 && op <= 0x98) || (op >= 0xa0 && op <= 0xa6);
     let r = if two {
         let Some(b) = stack.pop() else { return Err(INVALID_CODE) };
         let Some(a) = stack.pop() else { return Err(INVALID_CODE) };
-        binary(op, a, b)?
+        let r = binary(op, a, b)?;
+        // A sum is slow only where its result is subnormal, a product or quotient where any of the three is.
+        let slow = if op == 0xa0 || op == 0xa1 { is_subnormal64(r) }
+            else if op == 0xa2 || op == 0xa3 { is_subnormal64(a) || is_subnormal64(b) || is_subnormal64(r) }
+            else if op == 0x92 || op == 0x93 { is_subnormal32(r) }
+            else if op == 0x94 || op == 0x95 { is_subnormal32(a) || is_subnormal32(b) || is_subnormal32(r) }
+            else { false };
+        if slow {
+            charge(fuel, SUBNORMAL)?;
+        }
+        r
     } else {
         let Some(a) = stack.pop() else { return Err(INVALID_CODE) };
         if (op >= 0xa8 && op <= 0xab) || (op >= 0xae && op <= 0xb1) || op >= 0xE0 {
             truncate(op, a)?
         } else {
-            unary(op, a)?
+            let r = unary(op, a)?;
+            if (op == 0x91 && is_subnormal32(a)) || (op == 0x9f && is_subnormal64(a))
+                || (op == 0xb6 && (is_subnormal64(a) || is_subnormal32(r))) || (op == 0xbb && is_subnormal32(a)) {
+                charge(fuel, SUBNORMAL)?;
+            }
+            r
         }
     };
     // One value was popped at least, so there is room for one.

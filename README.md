@@ -39,14 +39,23 @@ tools/wasm-run PLUGIN.wasm [--call NAME] [ARG ...] [--fuel N] [--pages N] [--tim
 ```
 
 The plugin's input comes from standard input. `--call` names the exported function (default `run`),
-each `ARG` is a number or `TYPE:VALUE` (`i64:5`, `f64:2.5`), `--fuel` limits the work a call may do (default
-3 billion units, about 30 seconds at worst: one per instruction, plus one per 64 bytes that an
-instruction or host call moves, fills or zeroes; see `docs/PROOFS.md`), and `--pages` limits memory in
-64 KiB pages (default 4096, 256 MiB). `--timeout` stops the run after so many seconds whatever the fuel
-(default 60, 0 for none); it is a backstop kept by the Python script, outside what is proved, and
-since the runner writes its output only when the job ends, a run that it stops prints nothing else. The
-module's start function gets the same fuel as the call.
-`--max-module-mib` changes the runner's limit on a module's size (default 128).
+each `ARG` is a number or `TYPE:VALUE` (`i64:5`, `f64:2.5`), and `--pages` limits memory in 64 KiB pages
+(default 4096, 256 MiB). `--max-module-mib` changes the runner's limit on a module's size (default 128).
+
+Two options limit how long a plugin runs:
+
+- **`--fuel` limits its work** (default 3 billion units). An instruction costs one unit, and more when it moves
+  many bytes or reaches a far part of memory or code ([how it is counted](docs/PROOFS.md#how-fuel-is-counted)).
+  The runner itself keeps this limit, and Rattle proves that every call ends within it. It isn't a clock:
+  the default lasts 15 to 25 seconds in ordinary plugins on the machine that wrote this, and about 75 seconds
+  in the slowest plugin that we could build. The module's start function gets the same fuel as the call.
+- **`--timeout` limits its time** (default 60 seconds, 0 for none). The Python script and Linux keep this limit,
+  outside what is proved. The runner writes its output only when the job ends, so a run that is stopped
+  prints nothing else.
+
+If you start the runner without this script, set a limit on time yourself, such as `ulimit -t`.
+Loading a module takes at most about 1 GiB of memory, whatever is in it
+([measured](docs/PROOFS.md#the-memory-that-loading-takes)); a lower `--max-module-mib` lowers that.
 
 A plugin may import these functions from `env`:
 
@@ -99,7 +108,8 @@ them is refused with `unsupported feature`. The runner doesn't validate types ah
 at run time whatever it relies on, so an invalid module traps or misbehaves inside its box.
 
 Limits: modules up to 128 MiB (the host may set another limit) with up to 16,777,216 instructions in all, up to 50,000 locals per
-function, and blocks that take or give up to 1,000 values each; a module past any of them is refused
+function, and blocks that take or give up to 1,000 values each. What a module's parts need once loaded is
+limited too, so one made of tens of millions of tiny parts is refused. A module past any of these is refused
 with `too large` or `unsupported feature`. The full list, with the run-time limits, is in
 [docs/PROOFS.md](docs/PROOFS.md).
 
@@ -110,8 +120,8 @@ with `too large` or `unsupported feature`. The full list, with the run-time limi
 | WebAssembly's official tests, for the supported features | 20,369 pass, 0 fail |
 | Random valid modules, compared with Wasmtime | 20,000 modules, all agree |
 | Attack plugins that try to get out | 42 of 42 contained |
-| The testing team's limit checks (fuel, sizes, malformed binaries, input memory) | 11 of 11 pass |
-| What the `wasm-run` command makes of plugins' output, fake results included | 18 of 18 pass |
+| Limit checks (time, fuel, sizes, loading memory, malformed binaries, input memory) | 29 of 29 pass |
+| What the `wasm-run` command makes of plugins' output, fake results included, and its time limit | 20 of 20 pass |
 | Damaged and random modules | 20,000 (50,000 on the first build), no crash or hang |
 
 [results/RESULTS.md](results/RESULTS.md) has the numbers and how to rerun each.

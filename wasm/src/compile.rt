@@ -11,7 +11,7 @@
 //! - call: `a` is the function. call_indirect: `a` is the type.
 //! - local.*, global.*: `a` is the index. Loads and stores: `a` is the offset. Constants: `v`.
 
-use crate::module::{FuncType, Func, Ins, Module, I32, I64, F32, F64, INVALID, MALFORMED, MAX_LOCALS, TOO_LARGE, UNSUPPORTED};
+use crate::module::{FuncType, Func, Ins, Module, I32, I64, F32, F64, INS_BYTES, INVALID, MALFORMED, MAX_LOCALS, TOO_LARGE, UNSUPPORTED, block, exact, take};
 use crate::float::is_float;
 use crate::reader::{byte, bytes, s32_leb, s64_leb, u32_leb};
 
@@ -88,6 +88,9 @@ pub fn is_numeric(op: u8) -> bool {
         || (op >= 0xc0 && op <= 0xc4)
 }
 
+/// The longest list, in items, that is copied once it is whole.
+const SHORT: usize = 1 << 20;
+
 /// What a function's instructions may refer to.
 #[derive(Clone, Copy)]
 struct Context {
@@ -98,6 +101,8 @@ struct Context {
     has_memory: bool,
     /// The data count section's count, if the module has one.
     data_count: Option<u32>,
+    /// How many bytes of the host's memory the function may take.
+    memory: usize,
 }
 
 /// The instructions so far, and the blocks that are open, by the index of their first instruction.
@@ -107,6 +112,16 @@ struct Builder {
     targets: Vec<u32>,
     open: Vec<usize>,
     ended: bool,
+    /// How many instructions `code` has room for.
+    room: usize,
+}
+
+/// The most memory that a function takes while it is decoded, with room for so many instructions and
+/// this many targets. A list doubles as it grows, and its old copy is held while its items move. The
+/// list of open blocks (8 bytes each) is never longer than the code.
+#[total]
+fn growing(room: usize, targets: usize) -> usize {
+    room.saturating_mul(INS_BYTES + 8).saturating_add(targets.saturating_mul(8))
 }
 
 /// One instruction, whose opcode `op` was just read.
@@ -169,6 +184,9 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
         let Some(n) = u32_leb(s, pos) else { return Err(MALFORMED) };
         if *pos > s.len() || n as usize > s.len() - *pos {
             return Err(MALFORMED);
+        }
+        if growing(b.room, b.targets.len() + n as usize + 1) > cx.memory {
+            return Err(TOO_LARGE);
         }
         let start = b.targets.len();
         for _ in 0..n {
@@ -309,9 +327,12 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
 }
 
 /// Function k of the code section, which the module defines.
-/// It may have at most `budget` instructions, and needs the data count section's count, if any.
+/// It may have at most `budget` instructions, needs the data count section's count, if any, and pays
+/// for what it keeps out of `memory`.
 #[total]
-pub fn function(s: &[u8], m: &Module, k: usize, budget: usize, data_count: Option<u32>) -> Result<Func, u8> {
+pub fn function(s: &[u8], m: &Module, k: usize, budget: usize, data_count: Option<u32>, memory: &mut usize) -> Result<Func, u8>
+    ensures falls { memory.new ≤ memory.old }
+{
     if k >= m.func_types.len() {
         return Err(MALFORMED);
     }
@@ -347,8 +368,8 @@ pub fn function(s: &[u8], m: &Module, k: usize, budget: usize, data_count: Optio
     let has_table = m.table.is_some();
     let has_memory = m.memory.is_some();
 
-    let cx = Context { all_locals, funcs, nglobals, has_table, has_memory, data_count };
-    let mut b = Builder { code: Vec::new(), targets: Vec::new(), open: Vec::new(), ended: false };
+    let cx = Context { all_locals, funcs, nglobals, has_table, has_memory, data_count, memory: *memory };
+    let mut b = Builder { code: Vec::new(), targets: Vec::new(), open: Vec::new(), ended: false, room: 0 };
     while pos < s.len() {
         if b.ended {
             return Err(MALFORMED);
@@ -356,12 +377,29 @@ pub fn function(s: &[u8], m: &Module, k: usize, budget: usize, data_count: Optio
         if b.code.len() >= budget {
             return Err(TOO_LARGE);
         }
+        if b.code.len() >= b.room {
+            b.room = if b.room == 0 { 4 } else { b.room.saturating_mul(2) };
+            if growing(b.room, b.targets.len()) > *memory {
+                return Err(TOO_LARGE);
+            }
+        }
         let Some(op) = byte(s, &mut pos) else { return Err(MALFORMED) };
         instruction(op, s, &mut pos, m, cx, &mut b)?;
     }
-    let Builder { code, targets, open: _, ended } = b;
+    let Builder { code, targets, open: _, ended, room } = b;
     if !ended {
         return Err(MALFORMED);
     }
+    // What the function keeps is paid for. A short list is copied, so that it takes no more than its
+    // length, while the memory it was decoded in is still held. A long one stays as it grew.
+    let room = if room <= SHORT { code.len() } else { room };
+    let slots = if targets.len() <= SHORT { targets.len() } else { targets.len().saturating_mul(2) };
+    take(memory, block(room.saturating_mul(INS_BYTES)))?;
+    take(memory, block(slots.saturating_mul(4)))?;
+    if room <= SHORT && growing(room.saturating_mul(2), slots) > *memory {
+        return Err(TOO_LARGE);
+    }
+    let code = if room <= SHORT { exact(&code) } else { code };
+    let targets = if slots <= SHORT { exact(&targets) } else { targets };
     Ok(Func { ty, locals, code, targets })
 }

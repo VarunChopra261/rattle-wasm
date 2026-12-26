@@ -78,6 +78,7 @@ struct Machine {
     nlocals: usize,
     /// The first of its labels.
     label_base: usize,
+    near: Near,
 }
 
 #[total]
@@ -108,6 +109,67 @@ pub fn charge(fuel: &mut u64, n: u64) -> Result<(), u8>
     }
     *fuel -= n;
     Ok(())
+}
+
+/// What reaching a far place costs. The host's processor waits for its main memory then, which takes as
+/// long as tens of ordinary instructions, so without this a plugin that jumps around a big memory could
+/// make its fuel last many times longer than any other.
+pub const FAR: u64 = 16;
+
+/// How many places count as near, in each of the two lists below.
+const NEAR: usize = 256;
+
+/// What a plugin used lately, which the processor's caches most likely still hold: `pages`, the 4 KiB
+/// pages of its memory, and `places`, everything else that it can pick by number (functions, stretches of
+/// code, table slots, globals, segments, input). Each has one slot to be in, so a look is quick.
+#[derive(Drop)]
+pub struct Near {
+    pages: Vec<u32>,
+    places: Vec<u64>,
+}
+
+/// The kinds of place, in a place's top bits.
+pub const FUNCTION: u64 = 1 << 56;
+pub const CODE: u64 = 2 << 56;
+pub const SLOT: u64 = 3 << 56;
+pub const GLOBAL: u64 = 4 << 56;
+pub const TARGET: u64 = 5 << 56;
+pub const SEGMENT: u64 = 6 << 56;
+pub const INPUT: u64 = 7 << 56;
+
+impl Near {
+    #[total]
+    fn new() -> Near {
+        Near { pages: vec![u32::MAX; NEAR], places: vec![0; NEAR] }
+    }
+
+    /// Reaches the byte at `addr + offset` of the plugin's memory: costs `FAR` unless its page is near.
+    #[total]
+    pub fn page(&mut self, addr: u32, offset: u32, fuel: &mut u64) -> Result<(), u8>
+        ensures fuel { fuel.new ≤ fuel.old }
+    {
+        let page = ((addr as u64 + offset as u64) >> 12) as u32;
+        let slot = ((page ^ (page >> 8)) & 255) as usize;
+        if slot < self.pages.len() && self.pages[slot] != page {
+            self.pages[slot] = page;
+            return charge(fuel, FAR);
+        }
+        Ok(())
+    }
+
+    /// Reaches place `n` of this kind: costs `cost` unless it is near.
+    #[total]
+    pub fn place(&mut self, kind: u64, n: u64, cost: u64, fuel: &mut u64) -> Result<(), u8>
+        ensures fuel { fuel.new ≤ fuel.old }
+    {
+        let place = kind | n;
+        let slot = ((n ^ (n >> 8) ^ (n >> 20) ^ (kind >> 51)) & 255) as usize;
+        if slot < self.places.len() && self.places[slot] != place {
+            self.places[slot] = place;
+            return charge(fuel, cost);
+        }
+        Ok(())
+    }
 }
 
 /// The fuel for moving `bytes` bytes.
@@ -303,7 +365,7 @@ fn store(mem: &mut Memory, op: u8, offset: u32, addr: u32, value: u64) -> Result
 
 /// Instructions on memory as a whole.
 #[total]
-fn memory_op(stack: &mut Vec<u64>, mem: &mut Memory, op: u8, fuel: &mut u64) -> Result<(), u8>
+fn memory_op(stack: &mut Vec<u64>, mem: &mut Memory, near: &mut Near, op: u8, fuel: &mut u64) -> Result<(), u8>
     ensures fuel { fuel.new ≤ fuel.old }
 {
     if op == 0x3f {
@@ -330,6 +392,10 @@ fn memory_op(stack: &mut Vec<u64>, mem: &mut Memory, op: u8, fuel: &mut u64) -> 
         return Err(OUT_OF_BOUNDS);
     }
     charge(fuel, for_bytes(n as u64))?;
+    near.page(d, 0, fuel)?;
+    if op == 0xF0 {
+        near.page(src, 0, fuel)?;
+    }
     let ok = if op == 0xF0 { mem.copy(d, src, n) } else { mem.fill(d, (src & 0xff) as u8, n) };
     if ok { Ok(()) } else { Err(OUT_OF_BOUNDS) }
 }
@@ -358,6 +424,19 @@ fn keep(stack: &mut Vec<u64>, height: usize, arity: usize) -> Result<(), u8> {
     Ok(())
 }
 
+/// Goes on at instruction `to` of the running function. Code is read in order, so only a jump out of
+/// a stretch of 128 instructions (4 KiB) can reach a far one.
+#[total]
+fn jump(m: &mut Machine, to: usize, fuel: &mut u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    if (to ^ m.pc) >> 7 != 0 {
+        m.near.place(CODE, ((m.fi as u64) << 20) ^ (to as u64 >> 7), FAR, fuel)?;
+    }
+    m.pc = to;
+    Ok(())
+}
+
 #[total]
 fn push_label(m: &mut Machine, label: Label) -> Result<(), u8> {
     if m.labels.len() >= MAX_LABELS {
@@ -381,8 +460,7 @@ fn branch(m: &mut Machine, depth: usize, fuel: &mut u64) -> Result<(), u8>
     charge(fuel, label.arity as u64 / 8)?;
     keep(&mut m.stack, label.height, label.arity)?;
     m.labels.truncate(at);
-    m.pc = label.cont;
-    Ok(())
+    jump(m, label.cont, fuel)
 }
 
 /// How many values function `fi` (one the module defines) gives back.
@@ -441,7 +519,10 @@ fn enter(m: &mut Machine, module: &Module, k: usize, fuel: &mut u64) -> Result<(
     if len > MAX_STACK || func.locals > MAX_STACK - len {
         return Err(CALL_STACK);
     }
-    // Each local is zeroed: 8 bytes.
+    // Its record, its type and its code are apart.
+    m.near.place(FUNCTION, k as u64, 2 * FAR, fuel)?;
+    // A call is more work than other instructions, and each local is zeroed: 8 bytes.
+    charge(fuel, 1)?;
     charge(fuel, for_bytes(func.locals as u64 * 8))?;
     let mut i = 0;
     while i < func.locals {
@@ -494,7 +575,7 @@ fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, f: usize, fuel: 
             return Err(INVALID_CODE);
         }
         let np = inst.module.types[imp.ty].params.len();
-        return host::call(h, &mut inst.memory, imp.host, np, &mut m.stack, fuel);
+        return host::call(h, &mut inst.memory, &mut m.near, imp.host, np, &mut m.stack, fuel);
     }
     enter(m, &inst.module, f - nimports, fuel)
 }
@@ -520,19 +601,21 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) 
     if is_numeric(op) {
         numeric(&mut m.stack, op)?;
     } else if float::is_float(op) {
-        float::run(&mut m.stack, op)?;
+        float::run(&mut m.stack, op, fuel)?;
     } else if op == 0x41 || op == 0x42 || op == 0x43 || op == 0x44 {
         push(&mut m.stack, ins.v)?;
     } else if op >= 0x28 && op <= 0x35 {
         let addr = lo(pop(&mut m.stack)?);
         let v = load(&inst.memory, op, ins.a, addr)?;
+        m.near.page(addr, ins.a, fuel)?;
         push(&mut m.stack, v)?;
     } else if op >= 0x36 && op <= 0x3e {
         let v = pop(&mut m.stack)?;
         let addr = lo(pop(&mut m.stack)?);
         store(&mut inst.memory, op, ins.a, addr, v)?;
+        m.near.page(addr, ins.a, fuel)?;
     } else if op == 0x3f || op == 0x40 || op == 0xF0 || op == 0xF1 {
-        memory_op(&mut m.stack, &mut inst.memory, op, fuel)?;
+        memory_op(&mut m.stack, &mut inst.memory, &mut m.near, op, fuel)?;
     } else if op == 0xF2 {
         let n = lo(pop(&mut m.stack)?) as usize;
         let from = lo(pop(&mut m.stack)?) as usize;
@@ -547,6 +630,8 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) 
             return Err(OUT_OF_BOUNDS);
         }
         charge(fuel, for_bytes(n as u64))?;
+        m.near.page(d, 0, fuel)?;
+        m.near.place(SEGMENT, ((k as u64) << 20) ^ (from as u64 >> 12), 2 * FAR, fuel)?;
         // The bytes go in through `Memory::write`, like any store.
         if !inst.memory.write(d, 0, &bytes[from..from + n]) {
             return Err(OUT_OF_BOUNDS);
@@ -556,6 +641,7 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) 
         if k >= inst.dropped.len() {
             return Err(INVALID_CODE);
         }
+        m.near.place(SEGMENT, (k as u64) << 20, 2 * FAR, fuel)?;
         inst.dropped[k] = true;
     } else if op == 0x20 || op == 0x21 || op == 0x22 {
         let a = ins.a as usize;
@@ -584,6 +670,7 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) 
         if a >= inst.globals.len() {
             return Err(INVALID_CODE);
         }
+        m.near.place(GLOBAL, a as u64 >> 9, FAR, fuel)?;
         let v = inst.globals[a];
         push(&mut m.stack, v)?;
     } else if op == 0x24 {
@@ -592,6 +679,7 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) 
         if a >= inst.globals.len() {
             return Err(INVALID_CODE);
         }
+        m.near.place(GLOBAL, a as u64 >> 9, FAR, fuel)?;
         inst.globals[a] = v;
     } else if op == 0x1a {
         pop(&mut m.stack)?;
@@ -620,10 +708,10 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) 
         };
         push_label(m, label)?;
         if !go {
-            m.pc = ins.v as usize;
+            jump(m, ins.v as usize, fuel)?;
         }
     } else if op == 0x05 {
-        m.pc = ins.x;
+        jump(m, ins.x, fuel)?;
     } else if op == 0x0b {
         if ins.a == 1 {
             return ret(m, &inst.module, fuel);
@@ -651,6 +739,7 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) 
             return Err(INVALID_CODE);
         }
         let depth = targets[at] as usize;
+        m.near.place(TARGET, ((m.fi as u64) << 24) ^ (at as u64 >> 10), FAR, fuel)?;
         branch(m, depth, fuel)?;
     } else if op == 0x0f {
         return ret(m, &inst.module, fuel);
@@ -662,12 +751,13 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) 
             return Err(UNDEFINED_ELEMENT);
         }
         let f = inst.table[i];
+        m.near.place(SLOT, i as u64, 2 * FAR, fuel)?;
         if f == NULL {
             return Err(UNINITIALIZED);
         }
         let Some(t) = inst.module.type_of(f) else { return Err(INVALID_CODE) };
-        // Comparing the types reads their lists of values.
-        charge(fuel, for_bytes(type_size(&inst.module, t)))?;
+        // Comparing the types reads their lists of values, one by one.
+        charge(fuel, type_size(&inst.module, t) / 16)?;
         if !same_type(&inst.module, t, ins.a as usize) {
             return Err(SIGNATURE);
         }
@@ -695,6 +785,7 @@ pub fn invoke(inst: &mut Instance, h: &mut Host<'_>, f: usize, values: &[u64], f
         locals: 0,
         nlocals: 0,
         label_base: 0,
+        near: Near::new(),
     };
     let mut i = 0;
     while i < values.len() {
@@ -705,14 +796,14 @@ pub fn invoke(inst: &mut Instance, h: &mut Host<'_>, f: usize, values: &[u64], f
     let mut left = fuel;
     if f < nimports {
         call(&mut m, inst, h, f, &mut left)?;
-        let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _ } = m;
+        let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _, near: _ } = m;
         return Ok(stack);
     }
     enter(&mut m, &inst.module, f - nimports, &mut left)?;
     while left > 0 {
         left -= 1;
         if step(&mut m, inst, h, &mut left)? {
-            let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _ } = m;
+            let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _, near: _ } = m;
             return Ok(stack);
         }
     }
@@ -723,7 +814,7 @@ pub fn invoke(inst: &mut Instance, h: &mut Host<'_>, f: usize, values: &[u64], f
 /// It doesn't run the start function.
 #[total]
 pub fn instantiate(module: Module, cap: u32) -> Result<Instance, u8> {
-    let mut globals: Vec<u64> = Vec::new();
+    let mut globals: Vec<u64> = Vec::with_capacity(module.globals.len());
     let mut i = 0;
     while i < module.globals.len() {
         let g = module.globals[i];
@@ -764,7 +855,7 @@ pub fn instantiate(module: Module, cap: u32) -> Result<Instance, u8> {
         table.push(NULL);
         k += 1;
     }
-    let mut dropped: Vec<bool> = Vec::new();
+    let mut dropped: Vec<bool> = Vec::with_capacity(module.datas.len());
     let mut s = 0;
     while s < module.datas.len() {
         dropped.push(module.datas[s].active);

@@ -22,12 +22,12 @@ try:
 except ImportError:  # Windows
     resource = None
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 HERE = os.path.dirname(os.path.realpath(__file__))
 SKILL = os.path.dirname(HERE)
 EXAMPLES = os.path.join(SKILL, "examples")
 RUNNER = os.path.join(HERE, "wasm-run-linux-x86_64")
-RUNNER_SHA256 = "6e2cbd944e00429076fe2f83e6a66fa35af376021699a1552b9f0c7edaeace64"
+RUNNER_SHA256 = "0dc6dd0a7abd240a534a478cf229390fceb20cbb38c460dbb5af734e013a60c0"
 
 MIB = 1 << 20
 MAX_MODULE = 64 * MIB
