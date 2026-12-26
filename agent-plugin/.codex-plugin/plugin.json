@@ -1,0 +1,16 @@
+{
+  "name": "rattle-wasm",
+  "version": "0.1.0",
+  "description": "Run .wasm files in a sandbox whose memory isolation is proved, from your coding agent.",
+  "author": { "name": "Varun Chopra" },
+  "license": "Apache-2.0",
+  "skills": "./skills/",
+  "mcpServers": "./codex.mcp.json",
+  "interface": {
+    "displayName": "rattle-wasm",
+    "shortDescription": "Run .wasm files in a sandbox whose memory isolation is proved, from your coding agent.",
+    "developerName": "Varun Chopra",
+    "category": "Developer Tools",
+    "defaultPrompt": ["Run example:hello.wasm in the rattle-wasm sandbox"]
+  }
+}

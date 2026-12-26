@@ -48,6 +48,7 @@ release `rattle-toolchain-3237c14`.
 | `wasm/proofs/` | The proofs, the loops' invariants and measures, and `Guarantee.antt`, which pins the verdict's claim |
 | `tools/wasm-run`, `tools/wasmjob.py` | The command, and the job format in Python |
 | `plugins/` | Sample plugins and `build.sh` |
+| `agent-plugin/`, `.claude-plugin/` | The add-on for coding agents, with its own docs and tests, and the listing that Claude Code and Codex install it from |
 | `tests/` | The official tests' runner, attacks, and fuzzing |
 
 ## The job format

@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "rattle-wasm": {
+      "command": "python3",
+      "args": ["./skills/rattle-wasm/scripts/rattle_wasm.py", "mcp"],
+      "cwd": ".",
+      "env_vars": ["RATTLE_WASM_ROOTS", "RATTLE_WASM_MAX_SECONDS", "RATTLE_WASM_MAX_MEMORY_MIB", "RATTLE_WASM_BACKEND", "DOCKER_HOST", "DOCKER_CONTEXT"]
+    }
+  }
+}

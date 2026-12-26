@@ -60,6 +60,26 @@ A plugin may import these functions from `env`:
 `plugins/` has four samples: `hello.wat`, `wordcount.c`, `sha256.rs` and `mandelbrot.c` (floats), with
 `build.sh` to rebuild them.
 
+## Use it from a coding agent
+
+[agent-plugin/](agent-plugin/README.md) is an add-on that lets Claude Code, Codex, Cursor and other coding
+agents run, inspect and write plugins in this sandbox. In Claude Code:
+
+```sh
+claude plugin marketplace add VarunChopra261/rattle-wasm
+claude plugin install rattle-wasm@rattle-wasm
+```
+
+In Codex:
+
+```sh
+codex plugin marketplace add VarunChopra261/rattle-wasm
+codex plugin add rattle-wasm@rattle-wasm
+```
+
+[Its README](agent-plugin/README.md) covers other agents, Mac and Windows. The add-on's script is outside
+the proof: [its security notes](agent-plugin/docs/SECURITY.md) say what that leaves to trust.
+
 ## What it supports
 
 WebAssembly 1.0 and most of 2.0: integer and float instructions (with NaNs as the spec allows), blocks
