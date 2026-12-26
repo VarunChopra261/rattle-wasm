@@ -1,10 +1,16 @@
 {
   "name": "rattle-wasm",
   "displayName": "rattle-wasm",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Run .wasm files in a sandbox whose memory isolation is proved, from your coding agent.",
   "author": { "name": "Varun Chopra" },
   "license": "Apache-2.0",
   "keywords": ["webassembly", "wasm", "sandbox"],
-  "skills": "./skills/"
+  "skills": "./skills/",
+  "mcpServers": {
+    "rattle-wasm": {
+      "command": "python3",
+      "args": ["${CURSOR_PLUGIN_ROOT}/skills/rattle-wasm/scripts/rattle_wasm.py", "mcp"]
+    }
+  }
 }

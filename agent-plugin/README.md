@@ -5,7 +5,7 @@ This add-on lets a coding agent run `.wasm` files in a sandbox. The sandbox is
 WebAssembly runner with a machine-checked proof that a module can't touch any memory but its own. A module gets no files, no network and no
 processes, only the input you give it.
 
-It works in Claude Code, Codex, Cursor and any agent that can start a local MCP server or run a command.
+It works in Claude Code, Codex, Grok Build (formerly Cursor) and any agent that can start a local MCP server or run a command.
 
 In this README, **add-on** is what you install into your agent, and **module** is the `.wasm` file it runs.
 (The rest of the repository calls those files plugins.)
@@ -43,24 +43,29 @@ codex plugin marketplace add VarunChopra261/rattle-wasm
 codex plugin add rattle-wasm@rattle-wasm
 ```
 
-### Cursor
+### Grok Build (formerly Cursor)
 
-Get the files, and link them where Cursor looks for local plugins. That adds the skill:
+In the terminal, with the `grok` command:
+
+```sh
+grok plugin install VarunChopra261/rattle-wasm#agent-plugin
+```
+
+For the desktop app, copy the folder to where it looks for local plugins (it skips links to other places):
 
 ```sh
 git clone https://github.com/VarunChopra261/rattle-wasm ~/rattle-wasm
-mkdir -p ~/.cursor/plugins/local && ln -s ~/rattle-wasm/agent-plugin ~/.cursor/plugins/local/rattle-wasm
+mkdir -p ~/.cursor/plugins/local
+cp -r ~/rattle-wasm/agent-plugin ~/.cursor/plugins/local/rattle-wasm
 ```
 
-Then, for the tools, run this and paste what it prints into `.cursor/mcp.json` in your project:
-
-```sh
-python3 ~/rattle-wasm/agent-plugin/skills/rattle-wasm/scripts/rattle_wasm.py config cursor
-```
+Restart the app, open **Customize** and check that the skill and the server `rattle-wasm` are there. If only
+the skill shows, `python3 ~/rattle-wasm/agent-plugin/skills/rattle-wasm/scripts/rattle_wasm.py config cursor`
+prints the server's settings for `.cursor/mcp.json` in your project, which the terminal reads too.
 
 ### Gemini CLI
 
-Clone as for Cursor, then:
+Clone the repository as for Grok Build's desktop app, then:
 
 ```sh
 gemini extensions install ~/rattle-wasm/agent-plugin
@@ -68,10 +73,10 @@ gemini extensions install ~/rattle-wasm/agent-plugin
 
 ### Any other agent
 
-Clone as for Cursor, then do either or both:
+Clone the repository in the same way, then do either or both:
 
 - **Tools:** `rattle_wasm.py config other` prints settings that most agents take. `config` also knows
-  `claude-code`, `codex`, `claude-desktop`, `copilot`, `opencode` and `zed`.
+  `claude-code`, `codex`, `grok-build`, `claude-desktop`, `copilot`, `opencode` and `zed`.
 - **Skill:** copy the folder `skills/rattle-wasm` to `~/.agents/skills/`, which many agents read. It is
   complete by itself. With no skills folder, tell the agent to read `SKILL.md`.
 
@@ -82,7 +87,7 @@ For claude.ai, zip the folder `skills/rattle-wasm` and upload it as a skill.
 Ask your agent: "Run example:hello.wasm in the rattle-wasm sandbox." It should answer with "Hello from
 inside the box!". If it doesn't:
 
-- `claude mcp list`, `codex mcp list` or your agent's own list shows whether the server started.
+- `claude mcp list`, `codex mcp list`, `grok mcp doctor` or your agent's own list shows whether the server started.
 - In a clone, `python3 agent-plugin/skills/rattle-wasm/scripts/rattle_wasm.py doctor` says whether your computer can run it.
 
 ## Settings

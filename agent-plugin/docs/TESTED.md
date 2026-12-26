@@ -1,6 +1,6 @@
 # What was really run
 
-On December 26, 2026, for version 0.1.0, on Linux x86-64. "Scripted model" means that the real agent
+On December 26, 2026, on Linux x86-64, for version 0.1.0 (and 0.1.1 for Grok Build). "Scripted model" means that the real agent
 program ran, but a small local server stood in for its model, so no account was used. That proves that the
 install, the tools and the project folder work. It doesn't show how well a given model picks the tools.
 
@@ -14,7 +14,8 @@ install, the tools and the project folder work. It doesn't show how well a given
 | Gemini CLI 0.74.1, extension | Install from a folder; the server connects and the skill is listed | Connects. No tool call was made |
 | opencode 1.19.6 | The settings that `config opencode` prints | Connects. No tool call was made |
 | The official MCP Python SDK 2.4.1, as any other client | List and call, with protocol 2026-07-28 | Works |
-| **Cursor** | Its manifest was checked against Cursor's published schema. Cursor itself was not run | **Not tested** |
+| Grok Build 1.0.116 in the terminal, plugin | Installed from GitHub with this README's command. `grok mcp doctor` connects and finds the three tools, and the skill is listed. A scripted model found the tools by search, ran a sample, used files by relative path, was refused a file outside the project, and inspected a module | Works. A run with `-p` needs `--allow "MCPTool(rattle-wasm__*)"` |
+| **Grok Build's desktop app (formerly Cursor)** | Its manifest follows the maker's plugin reference and passes its published schema. The app itself was not run | **Not tested** |
 | Claude Desktop, claude.ai, GitHub Copilot, Zed | Settings follow their documentation | **Not tested** |
 | Docker in place of the direct run | The whole test suite, on Linux x86-64 | Works |
 | **macOS, Windows, Linux on ARM** | Nothing was run on these computers | **Not tested** |
