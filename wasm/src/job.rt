@@ -59,7 +59,6 @@ pub fn trap_message(code: u8) -> &'static [u8] {
     else if code == exec::UNINITIALIZED { b"uninitialized element" }
     else if code == exec::SIGNATURE { b"indirect call type mismatch" }
     else if code == exec::CALL_STACK { b"call stack exhausted" }
-    else if code == exec::VALUE_STACK { b"value stack exhausted" }
     else if code == exec::FUEL { b"out of fuel" }
     else if code == exec::TABLE_BOUNDS { b"out of bounds table access" }
     else if code == exec::OUTPUT_LIMIT { b"output limit reached" }

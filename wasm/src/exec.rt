@@ -31,7 +31,6 @@ pub const UNDEFINED_ELEMENT: u8 = 5;
 pub const UNINITIALIZED: u8 = 6;
 pub const SIGNATURE: u8 = 7;
 pub const CALL_STACK: u8 = 8;
-pub const VALUE_STACK: u8 = 9;
 pub const INVALID_CODE: u8 = 10;
 pub const FUEL: u8 = 11;
 pub const TABLE_BOUNDS: u8 = 12;

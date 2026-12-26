@@ -4,13 +4,15 @@
 //! Turns a function body into the instructions of `ops`, in one pass.
 //!
 //! WebAssembly's code pushes and pops a stack. The height of that stack is known at every point of a valid
-//! function, so each value on it gets a slot, and the instructions name slots instead. Three things then
+//! function, so each value on it gets a slot, and the instructions name slots instead. Four things then
 //! save most of the steps:
 //!
 //! - Reading a local or a constant makes no instruction. The stack here notes what it is (`Value`), and
 //!   the instruction that uses it reads the local, or holds the constant itself.
 //! - A result that goes straight into a local is written there at once.
 //! - A comparison that a jump uses becomes part of the jump.
+//! - Pairs that compilers often make, like an address sum and a load, become one instruction, unless a jump
+//!   can go between them (`fence`).
 //!
 //! Where two paths meet, every value that is on the stack is in its own slot (`settle`). A block's end isn't
 //! known when a jump to it is made, so the jumps to it form a list, each holding the index of the one before,

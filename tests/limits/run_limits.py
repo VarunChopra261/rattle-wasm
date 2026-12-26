@@ -114,6 +114,8 @@ def f64(bits):
 
 
 DROP = b"\x1a"
+# Instructions that each need the one before, so that nothing merges them: 1,000 i32.eqz.
+CHAIN = i32c(0) + b"\x45" * 1000 + DROP
 MEMORY = {5: b"\x01\x00" + leb(N * 4096 // 65536 + 1)}
 MUL = b"\xa2" + DROP
 # (name, what, its module for the place numbered i(k), the instructions of each time)
@@ -129,12 +131,13 @@ PLACES = [
     ("br-table", "br_table with long lists", lambda i: flat(b"".join(b"\x02\x40" + i32c(0) + b"\x0e" + leb(4096 * i(1)) + b"\x00" * (4096 * i(1) + 1) + b"\x0b"
         for _ in range(N))), 4),
     ("segment", "data.drop", lambda i: flat(b"".join(b"\xfc\x09" + leb(i(k)) for k in range(N)), sections={**MEMORY, 12: leb(N), 11: vec([b"\x01\x00"] * N)}), 1),
-    ("jump", "jumps", lambda i: flat(b"".join(b"\x02\x40\x0c\x00" + (b"\x01" * 130 if i(1) else b"") + b"\x0b" for k in range(N))), 2),
+    ("jump", "jumps", lambda i: flat(b"".join(i32c(0) + b"\x04\x40" + (CHAIN if i(1) else b"") + b"\x0b" for k in range(N))), 3),
 ]
 # Products with a subnormal in or out, against ordinary ones.
 FLOATS = [("subnormal in", f64(100) + f64(0x3ff8000000000000)), ("subnormal out", f64(0x1ff0000000000000) + f64(0x1ff8000000000000))]
 
-# Time: these run out of 10^8 units, and may take at most this many times as long as a plain loop does.
+# Time: these run out of 10^8 units, and may take at most this many times as long as a loop of i32.eqz does,
+# in which each unit is an instruction that waits for the one before.
 TIME_FUEL, TIMES = 10**8, 10
 
 
@@ -178,16 +181,29 @@ MEMORY_CASES = [
     ("memory-tiny-parts", "127 MiB of tiny functions and empty data segments", "module: error: too large",
      lambda: packed(16_600_000, b"\0\x0b", memory=section(5, b"\x01\x00\x01"), datas=section(11, leb(SEGMENTS) + b"\x01\x00" * SEGMENTS))),
     ("memory-most-functions", "8.9 million empty functions", "module: ok", lambda: packed(8_900_000, b"\0\x0b")),
-    ("memory-small-tables", "6.1 million functions with a br_table each", "module: ok", lambda: packed(6_100_000, b"\0\x0e\0\0\x0b")),
+    ("memory-small-tables", "5.5 million functions with a br_table each", "module: ok", lambda: packed(5_500_000, b"\0" + i32c(0) + b"\x0e\0\0\x0b")),
     ("memory-most-types", "19 million types", "module: ok",
      lambda: packed(1, b"\0\x0b", types=leb(19_000_000) + b"\x60\0\0" * 19_000_000)),
-    ("memory-most-code", "16.7 million instructions in functions of 100", "module: ok", lambda: packed(167_000, b"\0" + b"\x01" * 99 + b"\x0b")),
+    ("memory-most-code", "16.7 million instructions in functions of 100", "module: ok",
+     lambda: packed(167_000, b"\0" + i32c(0) + b"\x45" * 97 + DROP + b"\x0b")),
+    ("memory-one-table", "a br_table with 30 million targets", "module: ok",
+     lambda: packed(1, b"\0\x02\x40" + i32c(0) + b"\x0e" + leb(30_000_000) + b"\0" * 30_000_001 + b"\x0b\x0b")),
 ]
 
 # Decoding limits and malformed binaries.
 DECODE_CASES = [
     ("module-too-large", "one function of 20 million nops",
      module([([], [I32])], [(0, [], b"\x01" * 20_000_000 + i32c(1))]), "module: error: too large"),
+    ("too-many-slots", "a function that puts 65,600 values on the stack",
+     module([NONE], [(0, [], i32c(1) * 65_600 + DROP * 65_600)]), "module: error: too large"),
+    ("locals-and-stack", "a function with 50,000 locals that puts 16,000 values on the stack",
+     module([NONE], [(0, [(50_000, I32)], i32c(1) * 16_000 + DROP * 16_000)]), "module: error: too large"),
+    ("most-slots", "a function with 50,000 locals that puts 15,000 values on the stack",
+     module([NONE], [(0, [(50_000, I32)], i32c(1) * 15_000 + DROP * 15_000)]), "module: ok"),
+    ("results-1001", "a function that gives 1,001 results",
+     module([([], [I32] * 1001)], [(0, [], i32c(1) * 1001)]), "module: error: too large"),
+    ("values-left", "a block that leaves more values than its type says",
+     module([NONE], [(0, [], b"\x02\x40" + i32c(1) + END + DROP)]), "module: error: invalid"),
     ("block-type-1001-params", "a block whose type has 1,001 params",
      module([NONE, ([I32] * 1001, [])], [(0, [], b"\x02\x01" + END)]), "module: error: too large"),
     ("custom-name-not-utf8", "a custom section whose name isn't UTF-8",
@@ -261,7 +277,7 @@ def main():
         got = [answer(flat(b * N), N * 6)[0] for b in (plain, operands + MUL)]
         report(got == ["ok", "trap: out of fuel"], "slow-float", what, "costs more" if got[0] != got[1] else got)
 
-    loop = module([NONE], [(0, [], LOOP + b"\x01" * 64 + BR0 + END)])
+    loop = module([NONE], [(0, [(1, I32)], LOOP + b"\x20\x00" + b"\x45" * 64 + b"\x21\x00" + BR0 + END)])
     plain = min(answer(loop, TIME_FUEL)[2] for _ in range(3))
     for name, what, make in TIME_CASES:
         m = make()
