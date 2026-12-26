@@ -80,7 +80,7 @@ codex plugin add rattle-wasm@rattle-wasm
 In Grok Build's terminal:
 
 ```sh
-grok plugin install VarunChopra261/rattle-wasm#agent-plugin
+grok plugin install VarunChopra261/rattle-wasm#agent-plugin --trust
 ```
 
 [Its README](agent-plugin/README.md) covers other agents, Mac and Windows. The add-on's script is outside
