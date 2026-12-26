@@ -85,6 +85,7 @@ with `too large` or `unsupported feature`. The full list, with the run-time limi
 | Random valid modules, compared with Wasmtime | 20,000 modules, all agree |
 | Attack plugins that try to get out | 42 of 42 contained |
 | The testing team's limit checks (fuel, sizes, malformed binaries, input memory) | 11 of 11 pass |
+| What the `wasm-run` command makes of plugins' output, fake results included | 18 of 18 pass |
 | Damaged and random modules | 20,000 (50,000 on the first build), no crash or hang |
 
 [results/RESULTS.md](results/RESULTS.md) has the numbers and how to rerun each.

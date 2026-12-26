@@ -7,8 +7,9 @@
              [--max-module-mib N] [--runner PATH] < input
 
 Standard input becomes the plugin's input (env.input_len / env.input_read). What the plugin prints
-goes to standard output, then a line `=> RESULTS` if the call gave any. A trap goes to standard
-error, with exit status 2. ARG is a number (an i32), or TYPE:VALUE with TYPE i32, i64, f32 or f64.
+goes to standard output byte for byte, then a line `=> RESULTS` if the call gave any (after a newline,
+if the plugin's output didn't end with one). A trap goes to standard error, with exit status 2.
+ARG is a number (an i32), or TYPE:VALUE with TYPE i32, i64, f32 or f64.
 
 --fuel limits the work a call may do (default 3 billion units: about 30 seconds at worst, and 10 MB
 through the sample SHA-256 plugin needs about 2 billion).
@@ -18,7 +19,7 @@ backstop that this script keeps, outside what is proved. The runner writes its o
 job ends, so a run stopped by the timeout prints nothing but the timeout. --max-module-mib raises or lowers the
 runner's 128 MiB limit on a module's size.
 """
-import os, struct, subprocess, sys
+import os, re, struct, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wasmjob
 
@@ -51,6 +52,32 @@ def show(word):
     if t == "f32":
         return f"f32:{struct.unpack('<f', struct.pack('<I', n))[0]!r}"
     return f"f64:{struct.unpack('<d', struct.pack('<Q', n))[0]!r}"
+
+
+STATUS = re.compile(rb"(?:ok(?: (?:i32|i64|f32|f64):\d+)*|trap: [a-z ]+|error: [a-z ]+)\n\Z")
+LOADED = b"module: ok\n"
+
+
+def split_output(out):
+    """Splits the runner's output in three: "module: " if the module didn't load or start (else ""), the
+    bytes the plugin printed, and the status.
+
+    The runner's own status always comes last, straight after the plugin's bytes: on the same line if
+    those don't end with a newline. A plugin can print text that looks like a status, so only the last
+    one counts. Before it, "module: ok" stands between what the start function and the call printed.
+    The runner's output can't always tell these apart: if the start function itself prints "module: ok"
+    and more after it, or a call prints "module: " just before it traps, the split can be wrong."""
+    for start in sorted((out.rfind(w) for w in (b"ok", b"trap: ", b"error: ")), reverse=True):
+        if start >= 0 and STATUS.match(out, start):
+            break
+    else:
+        raise ValueError("no status")
+    status, before = out[start:-1].decode("ascii"), out[:start]
+    if before.endswith(b"module: ") and not status.startswith("ok"):
+        return "module: ", before[:-len(b"module: ")], status
+    if LOADED not in before:
+        raise ValueError("no module line")
+    return "", before.replace(LOADED, b"", 1), status
 
 
 def main():
@@ -96,25 +123,23 @@ def main():
     except subprocess.TimeoutExpired:
         sys.stderr.write(f"trap: timed out after {timeout:g} s\n")
         return 2
-    out = r.stdout
-    lines = out.split(b"\n")
-    if not lines or not lines[0].startswith(b"module: ok"):
-        sys.stderr.write(lines[0].decode(errors="replace") + "\n")
+    try:
+        module_line, printed, status = split_output(r.stdout)
+    except ValueError:
+        sys.exit("wasm-run: the runner's answer couldn't be read")
+    sys.stdout.buffer.write(printed)
+    if module_line or not status.startswith("ok"):
+        sys.stdout.buffer.flush()
+        sys.stderr.write(module_line + status + "\n")
         return 2
-    body = b"\n".join(lines[1:])
-    # The last line is the call's result; everything before it was printed by the plugin.
-    printed, _, last = body.rstrip(b"\n").rpartition(b"\n")
-    if not last.startswith((b"ok", b"trap:", b"error:")):
-        printed, last = body, b""
-    sys.stdout.buffer.write(printed + (b"\n" if printed else b""))
-    last = last.decode()
-    if last.startswith("ok"):
-        words = last.split()[1:]
-        if words:
-            print("=> " + " ".join(show(w) for w in words))
-        return 0
-    sys.stderr.write(last + "\n")
-    return 2
+    words = status.split()[1:]
+    if words:
+        # The results get a line of their own, whatever the plugin printed last.
+        if printed and not printed.endswith(b"\n"):
+            sys.stdout.buffer.write(b"\n")
+        sys.stdout.buffer.flush()
+        print("=> " + " ".join(show(w) for w in words))
+    return 0
 
 
 if __name__ == "__main__":
