@@ -62,8 +62,8 @@ A plugin may import these functions from `env`:
 
 ## Use it from a coding agent
 
-[agent-plugin/](agent-plugin/README.md) is an add-on that lets Claude Code, Codex, Cursor and other coding
-agents run, inspect and write plugins in this sandbox. In Claude Code:
+[agent-plugin/](agent-plugin/README.md) is an add-on that lets Claude Code, Codex, Grok Build
+(formerly Cursor) and other coding agents run, inspect and write plugins in this sandbox. In Claude Code:
 
 ```sh
 claude plugin marketplace add VarunChopra261/rattle-wasm
@@ -75,6 +75,12 @@ In Codex:
 ```sh
 codex plugin marketplace add VarunChopra261/rattle-wasm
 codex plugin add rattle-wasm@rattle-wasm
+```
+
+In Grok Build's terminal:
+
+```sh
+grok plugin install VarunChopra261/rattle-wasm#agent-plugin
 ```
 
 [Its README](agent-plugin/README.md) covers other agents, Mac and Windows. The add-on's script is outside

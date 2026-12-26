@@ -22,7 +22,7 @@ try:
 except ImportError:  # Windows
     resource = None
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 HERE = os.path.dirname(os.path.realpath(__file__))
 SKILL = os.path.dirname(HERE)
 EXAMPLES = os.path.join(SKILL, "examples")
@@ -947,6 +947,7 @@ def config(agent):
     return {
         "claude-code": f"Run:\n\nclaude mcp add --scope user rattle-wasm -- {line}",
         "codex": f"Run:\n\ncodex mcp add rattle-wasm -- {line}",
+        "grok-build": f"Run:\n\ngrok mcp add rattle-wasm -- {line}",
         "cursor": "Put in .cursor/mcp.json in your project:\n\n" + pretty({"mcpServers": {"rattle-wasm": server}}),
         "claude-desktop": "Put in claude_desktop_config.json, with your own folder in RATTLE_WASM_ROOTS:\n\n" + pretty(
             {"mcpServers": {"rattle-wasm": {**server, "env": {"RATTLE_WASM_ROOTS": "/path/to/your/project"}}}}),
@@ -959,7 +960,7 @@ def config(agent):
     }.get(agent)
 
 
-AGENTS = ["claude-code", "codex", "cursor", "claude-desktop", "gemini", "copilot", "opencode", "zed", "other"]
+AGENTS = ["claude-code", "codex", "grok-build", "cursor", "claude-desktop", "gemini", "copilot", "opencode", "zed", "other"]
 
 
 def doctor():
