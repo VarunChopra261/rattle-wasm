@@ -1,7 +1,7 @@
 # What was really run
 
-On December 26, 2026, on Linux x86-64, for version 0.1.0 (and 0.1.1 for Grok Build). "Scripted model" means that the real agent
-program ran, but a small local server stood in for its model, so no account was used. That proves that the
+On December 26, 2026, on Linux x86-64, for version 0.1.0 (and 0.1.1 for Grok Build). For
+0.1.2, which only brings a newer runner, just the test suite was run again. "Scripted model" means that the real agent program ran, but a small local server stood in for its model, so no account was used. That proves that the
 install, the tools and the project folder work. It doesn't show how well a given model picks the tools.
 
 | Setup | What was run | Result |

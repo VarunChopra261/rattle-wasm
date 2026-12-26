@@ -1,8 +1,40 @@
 # Results
 
+## On branch `fix-time-and-memory-limits`
+
+Made on 2026-12-26 with the verified build `bin/wasm-run-linux-x86_64`, SHA-256
+`0dc6dd0a7abd240a534a478cf229390fceb20cbb38c460dbb5af734e013a60c0`. It corrects two limits that the documents
+stated and that a hostile plugin could pass:
+
+| Limit | Before | Now |
+|---|---|---|
+| Time that the default fuel lasts, stated as "about 30 seconds at worst" | about 375 s for a plugin that jumps around 64 MiB of memory (25.1 s for 200 million units), up to 470 s for others | 23 s for the same plugin; 76 s for the slowest that we could build. Limits by the clock stop it sooner: 60 s in `tools/wasm-run`, kept by Linux too |
+| Memory that loading a module takes, stated as "a little over 1 GiB at most" | 4,868 MiB for 127 MiB of tiny functions and empty data segments | at most 1,036 MiB in 57 shapes of module made to take the most; that one is refused as `too large` |
+
+How: reaching a far place in memory or code, and floats close to zero, cost more fuel, and decoding pays for its
+memory out of a fixed allowance before taking it. [docs/PROOFS.md](../docs/PROOFS.md) says what of this is proved
+and what is measured, with the tables.
+
+| Check | Result |
+|---|---|
+| Proof | every goal proved; three new planted bugs refused |
+| Official tests | 20,369 passed, 0 failed, 884 out of scope (as before) |
+| Attacks | 42 of 42 contained |
+| Limit checks | 29 of 29, 18 of them new. The build before passes 13 |
+| Against Wasmtime (seed 1) | 20,000 of 20,000 agree, 44,816 calls |
+| Damaged modules (seed 1) | 20,000, no failures |
+| `tools/wasm-run` checks | 20 of 20, 2 of them new: the time limit, and that it holds when the script is killed |
+| The add-on for coding agents | 19 of 19 of its tests |
+
+**What it costs ordinary plugins.** 23 runs of real add-ons gave the same output in the same time: 1.8% less on
+average, from 25% less to 6% more (one photo took 11% more at first, and 0.3% less over three
+longer comparisons), on a machine whose timings vary by about that much. They use more fuel: from nothing
+to 9% more in most, and 15 to 20% more in those that run a script language or fill templates (Rhai, Boa, MiniJinja).
+Big modules load in less memory: one of 16.7 million instructions took 716 MiB, 789 before.
+
 ## On branch `proof-check`
 
-Made on 2026-12-25 with the verified build `bin/wasm-run-linux-x86_64`, SHA-256
+Made on 2026-12-25 with a verified build of SHA-256
 `6e2cbd944e00429076fe2f83e6a66fa35af376021699a1552b9f0c7edaeace64`. It adds to `fixes-all` below: a
 job may set its own limit on a module's size (128 MiB by default), `tools/wasm-run` gives 3 billion
 units of fuel by default (10 billion before) and stops a run after 60 seconds, and a proof check

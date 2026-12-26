@@ -20,7 +20,8 @@ To rebuild the sample plugins you also need clang (with its `wasm32` target) and
 | `scripts/test-all.sh` | All of the below, briefly (`FUZZ=N` sets how many fuzz cases) |
 | `python3 tests/spec/run_spec.py RUNNER tests/spec/testsuite [NAME ...] [--show] [--why]` | The official tests. `--show` prints failures, `--why` says why a module is out of scope |
 | `python3 tests/attacks/run_attacks.py RUNNER` | 42 attacks that try to get out of their memory or wear the host down; each must be contained, and the memory must be unchanged after a trap |
-| `python3 tests/wrapper/run_wrapper.py [RUNNER]` | That `tools/wasm-run` passes on a plugin's output byte for byte, final newline or not, and doesn't take a fake result in it for the runner's own status |
+| `python3 tests/limits/run_limits.py RUNNER` | That fuel bounds time (bulk work, far places, slow floats), that loading stays within its memory, sizes, and malformed binaries. Needs about 2 GiB of free memory |
+| `python3 tests/wrapper/run_wrapper.py [RUNNER]` | That `tools/wasm-run` passes on a plugin's output byte for byte, final newline or not, and doesn't take a fake result in it for the runner's own status, and that its time limit holds, even when the script is killed |
 | `python3 tests/fuzz/differential.py RUNNER COUNT [SEED]` | Random valid modules, compared with Wasmtime call by call. Disagreements are saved as `/tmp/disagree-N.wasm` |
 | `python3 tests/fuzz/mutate.py RUNNER COUNT [SEED]` | Damaged modules and noise; any crash or hang is saved as `/tmp/mutant-N.wasm` |
 

@@ -25,14 +25,70 @@ pub const TOO_LARGE: u8 = 5;
 pub const MAX_LOCALS: usize = 50_000;
 pub const MAX_TABLE: usize = 1 << 20;
 
-/// The largest module accepted by default, in bytes; a job may set another limit. Apart from its
-/// instructions (bounded below, whatever the limit), decoding takes a few bytes of the host's memory
-/// per byte of the module at most.
+/// The largest module accepted by default, in bytes; a job may set another limit.
 pub const MAX_MODULE: usize = 128 << 20;
 
-/// The most instructions a module's functions may have between them. Each takes 32 bytes once
+/// The most of the host's memory that decoding may take, in bytes, besides the module itself and as
+/// much again as its size (which covers its data segments, whose bytes are copied). Everything that
+/// decoding keeps is paid for out of this, with `take`, before its memory is taken.
+pub const MAX_DECODED: usize = 768 << 20;
+
+/// The most instructions a module's functions may have between them. Each takes `INS_BYTES` once
 /// decoded, so this bounds the code to 512 MiB of the host's memory.
 pub const MAX_INSTRUCTIONS: usize = 1 << 24;
+
+/// How many bytes of the host's memory one item of each kind takes, besides the lists that it holds.
+/// A global and a data segment count what an instance keeps for them too.
+pub const INS_BYTES: usize = 32;
+const TYPE_BYTES: usize = 48;
+const IMPORT_BYTES: usize = 64;
+const FUNC_TYPE_BYTES: usize = 8;
+const FUNC_BYTES: usize = 64;
+const GLOBAL_BYTES: usize = 32;
+const EXPORT_BYTES: usize = 40;
+const SEGMENT_BYTES: usize = 40;
+const DATA_BYTES: usize = 49;
+
+/// Takes `n` bytes from the memory that decoding may still use, or refuses the module.
+#[total]
+pub fn take(memory: &mut usize, n: usize) -> Result<(), u8>
+    ensures paid { result ≡ Ok tt → memory.old ≡ memory.new + n }
+    ensures falls { memory.new ≤ memory.old }
+{
+    if *memory < n {
+        return Err(TOO_LARGE);
+    }
+    *memory -= n;
+    Ok(())
+}
+
+/// Takes the memory for `n` items of `size` bytes each.
+#[total]
+fn take_items(memory: &mut usize, n: usize, size: usize) -> Result<(), u8>
+    ensures falls { memory.new ≤ memory.old }
+{
+    take(memory, n.saturating_mul(size))
+}
+
+/// What a list of `n` bytes takes on the heap, which rounds small blocks up to 16 bytes and others by
+/// at most a quarter, or half a mebibyte.
+#[total]
+pub fn block(n: usize) -> usize {
+    if n <= 1024 {
+        (n + 15) / 16 * 16
+    } else {
+        let more = if n / 4 < 524_288 { n / 4 } else { 524_288 };
+        n.saturating_add(more)
+    }
+}
+
+/// A copy with room for no more than its items.
+#[total]
+pub fn exact<T: Copy + Drop>(items: &[T]) -> Vec<T> {
+    let mut copy = Vec::with_capacity(items.len());
+    copy.extend_from_slice(items);
+    copy
+}
 
 /// An element segment's null reference.
 pub const NULL_ITEM: u32 = u32::MAX;
@@ -186,9 +242,12 @@ fn count(s: &[u8], pos: &mut usize) -> Result<usize, u8> {
 }
 
 #[total]
-fn value_types(s: &[u8], pos: &mut usize) -> Result<Vec<u8>, u8> {
+fn value_types(s: &[u8], pos: &mut usize, memory: &mut usize) -> Result<Vec<u8>, u8>
+    ensures falls { memory.new ≤ memory.old }
+{
     let n = count(s, pos)?;
-    let mut out = Vec::new();
+    take(memory, block(n))?;
+    let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let Some(t) = byte(s, pos) else { return Err(MALFORMED) };
         out.push(value_type(t)?);
@@ -273,16 +332,18 @@ fn init(s: &[u8], pos: &mut usize, t: u8, known: usize, globals: &[Global]) -> R
 
 /// Section 1.
 #[total]
-fn type_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+fn type_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8> {
     let mut pos = 0;
     let n = count(s, &mut pos)?;
+    take_items(memory, n, TYPE_BYTES)?;
+    m.types = Vec::with_capacity(n);
     for _ in 0..n {
         let Some(form) = byte(s, &mut pos) else { return Err(MALFORMED) };
         if form != 0x60 {
             return Err(MALFORMED);
         }
-        let params = value_types(s, &mut pos)?;
-        let results = value_types(s, &mut pos)?;
+        let params = value_types(s, &mut pos, memory)?;
+        let results = value_types(s, &mut pos, memory)?;
         m.types.push(FuncType { params, results });
     }
     if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
@@ -290,9 +351,11 @@ fn type_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
 
 /// Section 2. Imports are resolved here, against what the host offers.
 #[total]
-fn import_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+fn import_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8> {
     let mut pos = 0;
     let n = count(s, &mut pos)?;
+    take_items(memory, n, IMPORT_BYTES)?;
+    m.imports = Vec::with_capacity(n);
     for _ in 0..n {
         let Some(module) = name(s, &mut pos) else { return Err(MALFORMED) };
         let Some(field) = name(s, &mut pos) else { return Err(MALFORMED) };
@@ -348,9 +411,11 @@ fn import_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
 
 /// Section 3.
 #[total]
-fn function_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+fn function_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8> {
     let mut pos = 0;
     let n = count(s, &mut pos)?;
+    take_items(memory, n, FUNC_TYPE_BYTES)?;
+    m.func_types = Vec::with_capacity(n);
     for _ in 0..n {
         let Some(t) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
         let t = t as usize;
@@ -401,9 +466,11 @@ fn memory_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
 
 /// Section 6.
 #[total]
-fn global_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+fn global_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8> {
     let mut pos = 0;
     let n = count(s, &mut pos)?;
+    take_items(memory, n, GLOBAL_BYTES)?;
+    m.globals.reserve_exact(n);
     for _ in 0..n {
         let Some(t) = byte(s, &mut pos) else { return Err(MALFORMED) };
         let t = value_type(t)?;
@@ -420,9 +487,11 @@ fn global_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
 
 /// Section 7.
 #[total]
-fn export_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+fn export_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8> {
     let mut pos = 0;
     let n = count(s, &mut pos)?;
+    take_items(memory, n, EXPORT_BYTES)?;
+    m.exports = Vec::with_capacity(n);
     for _ in 0..n {
         let Some(nm) = name(s, &mut pos) else { return Err(MALFORMED) };
         let Some(kind) = byte(s, &mut pos) else { return Err(MALFORMED) };
@@ -430,13 +499,8 @@ fn export_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
         if kind > 3 {
             return Err(MALFORMED);
         }
-        let mut copy = Vec::new();
-        let mut i = 0;
-        while i < nm.len() {
-            copy.push(nm[i]);
-            i += 1;
-        }
-        m.exports.push(Export { name: copy, kind, index: index as usize });
+        take(memory, block(nm.len()))?;
+        m.exports.push(Export { name: exact(nm), kind, index: index as usize });
     }
     if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
 }
@@ -444,9 +508,11 @@ fn export_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
 /// Section 9. Active segments of functions or null references for table 0; passive and declared
 /// segments are read and dropped, since no instruction here uses them.
 #[total]
-fn element_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+fn element_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8> {
     let mut pos = 0;
     let n = count(s, &mut pos)?;
+    take_items(memory, n, SEGMENT_BYTES)?;
+    m.elems = Vec::with_capacity(n);
     for _ in 0..n {
         let Some(flags) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
         if flags > 7 {
@@ -476,7 +542,8 @@ fn element_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
             }
         }
         let k = count(s, &mut pos)?;
-        let mut items = Vec::new();
+        take(memory, block(k.saturating_mul(4)))?;
+        let mut items = Vec::with_capacity(k);
         for _ in 0..k {
             let f = if exprs {
                 let Some(op) = byte(s, &mut pos) else { return Err(MALFORMED) };
@@ -515,17 +582,19 @@ fn element_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
 
 /// Section 10.
 #[total]
-fn code_section(s: &[u8], m: &mut Module, data_count: Option<u32>) -> Result<(), u8> {
+fn code_section(s: &[u8], m: &mut Module, data_count: Option<u32>, memory: &mut usize) -> Result<(), u8> {
     let mut pos = 0;
     let mut left = MAX_INSTRUCTIONS;
     let n = count(s, &mut pos)?;
     if n != m.func_types.len() {
         return Err(MALFORMED);
     }
+    take_items(memory, n, FUNC_BYTES)?;
+    m.funcs = Vec::with_capacity(n);
     for k in 0..n {
         let Some(size) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
         let Some(body) = bytes(s, &mut pos, size as usize) else { return Err(MALFORMED) };
-        let f = compile::function(body, m, k, left, data_count)?;
+        let f = compile::function(body, m, k, left, data_count, memory)?;
         let n = f.code.len();
         if n > left {
             return Err(TOO_LARGE);
@@ -538,9 +607,11 @@ fn code_section(s: &[u8], m: &mut Module, data_count: Option<u32>) -> Result<(),
 
 /// Section 11.
 #[total]
-fn data_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+fn data_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8> {
     let mut pos = 0;
     let n = count(s, &mut pos)?;
+    take_items(memory, n, DATA_BYTES)?;
+    m.datas = Vec::with_capacity(n);
     for _ in 0..n {
         let Some(flags) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
         let mut active = true;
@@ -564,13 +635,8 @@ fn data_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
         }
         let Some(size) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
         let Some(data) = bytes(s, &mut pos, size as usize) else { return Err(MALFORMED) };
-        let mut copy = Vec::new();
-        let mut i = 0;
-        while i < data.len() {
-            copy.push(data[i]);
-            i += 1;
-        }
-        m.datas.push(DataSegment { active, offset, bytes: copy });
+        take(memory, block(data.len()))?;
+        m.datas.push(DataSegment { active, offset, bytes: exact(data) });
     }
     if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
 }
@@ -606,6 +672,7 @@ pub fn decode(b: &[u8], max_module: usize) -> Result<Module, u8> {
     if b[4] != 1 || b[5] != 0 || b[6] != 0 || b[7] != 0 {
         return Err(MALFORMED);
     }
+    let mut memory = MAX_DECODED.saturating_add(b.len());
     let mut pos: usize = 8;
     let mut last: u8 = 0;
     let mut saw_code = false;
@@ -631,19 +698,19 @@ pub fn decode(b: &[u8], max_module: usize) -> Result<Module, u8> {
                 return Err(MALFORMED);
             }
         } else if id == 1 {
-            type_section(s, &mut m)?;
+            type_section(s, &mut m, &mut memory)?;
         } else if id == 2 {
-            import_section(s, &mut m)?;
+            import_section(s, &mut m, &mut memory)?;
         } else if id == 3 {
-            function_section(s, &mut m)?;
+            function_section(s, &mut m, &mut memory)?;
         } else if id == 4 {
             table_section(s, &mut m)?;
         } else if id == 5 {
             memory_section(s, &mut m)?;
         } else if id == 6 {
-            global_section(s, &mut m)?;
+            global_section(s, &mut m, &mut memory)?;
         } else if id == 7 {
-            export_section(s, &mut m)?;
+            export_section(s, &mut m, &mut memory)?;
         } else if id == 8 {
             let mut p = 0;
             let Some(f) = u32_leb(s, &mut p) else { return Err(MALFORMED) };
@@ -655,12 +722,12 @@ pub fn decode(b: &[u8], max_module: usize) -> Result<Module, u8> {
             }
             m.start = Some(f as usize);
         } else if id == 9 {
-            element_section(s, &mut m)?;
+            element_section(s, &mut m, &mut memory)?;
         } else if id == 10 {
-            code_section(s, &mut m, data_count)?;
+            code_section(s, &mut m, data_count, &mut memory)?;
             saw_code = true;
         } else if id == 11 {
-            data_section(s, &mut m)?;
+            data_section(s, &mut m, &mut memory)?;
         } else {
             let mut p = 0;
             let Some(c) = u32_leb(s, &mut p) else { return Err(MALFORMED) };

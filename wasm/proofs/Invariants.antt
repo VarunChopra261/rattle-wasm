@@ -49,16 +49,12 @@ module-init = record { loop-i = λ now. now.i ≤ length now.raw.now; loop-i-mea
 
 abbrev pub module-export_section : given.module-export_section-given
 module-export_section = record {
-  loop-s = λ _. ⊤;
-  loop-i = λ _. ⊤;
-  loop-i-measure = λ now. length now.nm - now.i;
+  loop-s = λ now. now.memory.old ≤ now.args.memory.old;
 }
 
 abbrev pub module-data_section : given.module-data_section-given
 module-data_section = record {
-  loop-s = λ _. ⊤;
-  loop-i = λ _. ⊤;
-  loop-i-measure = λ now. length now.data - now.i;
+  loop-s = λ now. now.memory.old ≤ now.args.memory.old;
 }
 
 abbrev pub module-decode : given.module-decode-given

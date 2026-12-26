@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # Copyright 2026 Varun Chopra
 # SPDX-License-Identifier: Apache-2.0
-"""Checks how tools/wasm-run tells a plugin's own output from the runner's status after it.
+"""Checks how tools/wasm-run tells a plugin's own output from the runner's status after it, and that its
+limit on time holds, also when the script itself is killed.
 
     python3 tests/wrapper/run_wrapper.py [RUNNER]
 
 A plugin prints whatever bytes it likes: without a final newline, or looking like a status. Needs no
 other tools: the small modules are put together here."""
-import os, subprocess, sys, tempfile
+import os, subprocess, sys, tempfile, time
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 RUNNER = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(ROOT, "bin", "wasm-run-linux-x86_64")
@@ -77,6 +78,38 @@ CASES = [
 ]
 
 
+# A function that loops for ever: loop, br 0, end.
+LOOP = (b"\0asm\1\0\0\0" + section(1, b"\x60\0\0") + section(3, b"\0") + section(7, name(b"run") + b"\0\0")
+        + section(10, b"\7\0\x03\x40\x0c\0\x0b\x0b"))
+
+
+def outlives_the_script(path):
+    """Kills wasm-run while a plugin loops with a timeout of 1 s. The runner must still end within a few
+    seconds. Gives what went wrong, or None."""
+    p = subprocess.Popen([sys.executable, os.path.join(ROOT, "tools", "wasm-run"), path, "--runner", RUNNER,
+                          "--fuel", str(10**18), "--timeout", "1"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    children, end = [], time.time() + 0.8
+    while not children and time.time() < end:
+        with open(f"/proc/{p.pid}/task/{p.pid}/children") as f:
+            children = f.read().split()
+    time.sleep(0.2)  # it has its job by now
+    p.kill()
+    p.wait()
+    if not children:
+        return "the runner wasn't seen"
+    end = time.time() + 10
+    while time.time() < end:
+        try:
+            with open(f"/proc/{children[0]}/stat") as f:
+                if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    return None
+        except OSError:
+            return None
+        time.sleep(0.1)
+    os.kill(int(children[0]), 9)
+    return "the runner was still going after 10 s"
+
+
 def main():
     failed = 0
     with tempfile.TemporaryDirectory() as d:
@@ -89,7 +122,19 @@ def main():
             if (r.returncode, r.stdout, r.stderr) != (status, out, err):
                 failed += 1
                 print(f"FAIL {what}: got {r.returncode} {r.stdout!r} {r.stderr[-200:]!r}, not {status} {out!r} {err!r}")
-    print(f"{len(CASES) - failed} of {len(CASES)} wrapper checks pass")
+        with open(path, "wb") as f:
+            f.write(LOOP)
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "wasm-run"), path, "--runner", RUNNER,
+                            "--fuel", str(10**18), "--timeout", "0.5"], input=b"", capture_output=True)
+        if (r.returncode, r.stdout, r.stderr) != (2, b"", b"trap: timed out after 0.5 s\n"):
+            failed += 1
+            print(f"FAIL timeout: got {r.returncode} {r.stdout!r} {r.stderr[-200:]!r}")
+        wrong = outlives_the_script(path)
+        if wrong:
+            failed += 1
+            print(f"FAIL time limit without the script: {wrong}")
+    total = len(CASES) + 2
+    print(f"{total - failed} of {total} wrapper checks pass")
     return 1 if failed else 0
 
 
