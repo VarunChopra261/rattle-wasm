@@ -48,8 +48,11 @@ codex plugin add rattle-wasm@rattle-wasm
 In the terminal, with the `grok` command:
 
 ```sh
-grok plugin install VarunChopra261/rattle-wasm#agent-plugin
+grok plugin install VarunChopra261/rattle-wasm#agent-plugin --trust
 ```
+
+`--trust` is your confirmation that this plugin may run its tool server on your computer. Without it, `grok`
+stops and asks you to add it.
 
 For the desktop app, copy the folder to where it looks for local plugins (it skips links to other places):
 
