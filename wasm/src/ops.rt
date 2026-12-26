@@ -55,11 +55,9 @@ pub const MEMORY_SIZE: u8 = 17;
 /// memory.grow, copy, fill, init and data.drop: the opcode is v's low byte, the segment is above it, and
 /// the operands start at slot a.
 pub const MEMORY: u8 = 18;
-/// [a] = a function of [b], by WebAssembly's opcode v: the integer ones that are rare.
-pub const UNARY: u8 = 19;
-/// The same for floats, of [b], or of [b] and [c].
-pub const FLOAT_1: u8 = 20;
-pub const FLOAT_2: u8 = 21;
+/// [a] = a function of floats that is rare, by WebAssembly's opcode v: of [b], to an integer, or of [b] and [c].
+pub const TRUNCATE: u8 = 20;
+pub const FLOAT_RARE: u8 = 21;
 
 /// The integer functions of one value that are common. Those of floats that only move bits are copies.
 pub const EQZ_32: u8 = 22;
@@ -139,3 +137,41 @@ pub const ADD_IF: u8 = 205;
 /// own stack in memory, and gives it back.
 pub const GLOBAL_ADD: u8 = 206;
 pub const GLOBAL_SUM: u8 = 207;
+
+/// Comparisons of floats, 32 bits and 64: eq, ne, lt, gt, le, ge.
+pub const FLOAT_COMPARE_32: u8 = 208;
+pub const FLOAT_COMPARE_64: u8 = 214;
+/// Common functions of one value: square roots, then the conversions that are named by what they
+/// give and what they take.
+pub const SQRT_32: u8 = 220;
+pub const SQRT_64: u8 = 221;
+pub const F32_I32: u8 = 222;
+pub const F32_U32: u8 = 223;
+pub const F64_I32: u8 = 224;
+pub const F64_U32: u8 = 225;
+pub const F64_I64: u8 = 226;
+pub const F32_I64: u8 = 247;
+pub const F32_U64: u8 = 248;
+pub const F64_U64: u8 = 249;
+pub const F32_F64: u8 = 227;
+pub const F64_F32: u8 = 228;
+pub const I32_F64: u8 = 229;
+pub const I32_F64_SAT: u8 = 230;
+/// Counts of bits, 32 and 64: zeros in front, zeros at the end, ones.
+pub const CLZ_32: u8 = 231;
+pub const CTZ_32: u8 = 232;
+pub const ONES_32: u8 = 233;
+pub const CLZ_64: u8 = 234;
+pub const CTZ_64: u8 = 235;
+pub const ONES_64: u8 = 236;
+pub const EXTEND_8_64: u8 = 237;
+pub const EXTEND_16_64: u8 = 238;
+/// Whole numbers next to a float: above, below, nearer to 0, and nearest.
+pub const CEIL_64: u8 = 239;
+pub const FLOOR_64: u8 = 240;
+pub const TRUNC_64: u8 = 241;
+pub const NEAREST_64: u8 = 242;
+pub const CEIL_32: u8 = 243;
+pub const FLOOR_32: u8 = 244;
+pub const TRUNC_32: u8 = 245;
+pub const NEAREST_32: u8 = 246;

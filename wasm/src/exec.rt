@@ -232,21 +232,6 @@ fn rem_u64(a: u64, b: u64) -> Result<u64, u8> {
     match a.checked_rem(b) { Some(q) => Ok(q), None => Err(DIVIDE_BY_ZERO) }
 }
 
-/// The integer instructions on one value that have none of their own in `ops`.
-#[total]
-fn unary(op: u8, x: u64) -> Result<u64, u8> {
-    let r = if op == 0x67 { lo(x).leading_zeros() as u64 }
-    else if op == 0x68 { lo(x).trailing_zeros() as u64 }
-    else if op == 0x69 { lo(x).count_ones() as u64 }
-    else if op == 0x79 { x.leading_zeros() as u64 }
-    else if op == 0x7a { x.trailing_zeros() as u64 }
-    else if op == 0x7b { x.count_ones() as u64 }
-    else if op == 0xc2 { (((x & 0xff) as u8).cast_signed() as i64).cast_unsigned() }
-    else if op == 0xc3 { (((x & 0xffff) as u16).cast_signed() as i64).cast_unsigned() }
-    else { return Err(INVALID_CODE) };
-    Ok(r)
-}
-
 // Loads: the bytes come from `Memory::read`, which gives only bytes inside the memory.
 
 #[total]
@@ -452,9 +437,6 @@ fn other(i: Ins, r: &mut [u64], module: &Module, memory: &mut Memory, table: &[u
     }
     let op = (i.v & 0xff) as u8;
     match i.op {
-        FLOAT_2 => { r[a] = float::two(op, r[b], r[c], fuel)?; }
-        FLOAT_1 => { r[a] = float::one(op, r[b], fuel)?; }
-        UNARY => { r[a] = unary(op, r[b])?; }
         CALL_TABLE => {
             let f = find(module, table, near, target(r[b]), target(i.v), fuel)?;
             let imports = module.imports.len();
@@ -541,8 +523,10 @@ fn steps(module: &Module, stack: &mut [u64], frames: &mut [Frame], memory: &mut 
         let code: &[Ins] = &module.funcs[f].code;
         let r: &mut [u64] = &mut stack[base..base + WINDOW];
         let entered = left;
-        // Whether the inner loop ended with a call, of function `next` with its first slot at `at`, or a return.
+        // Whether the inner loop ended with a call, of function `next` with its first slot at `at`, with a
+        // rare instruction on floats, or with a return.
         let mut calls = false;
+        let mut rare = false;
         let mut next: usize = 0;
         let mut at: usize = 0;
         loop {
@@ -911,6 +895,51 @@ fn steps(module: &Module, stack: &mut [u64], frames: &mut [Frame], memory: &mut 
                     more = near.place(GLOBAL, g as u64 >> 9, FAR);
                     globals[g] = lo(r[a]).wrapping_add(hi(i.v)) as u64;
                 }
+                // FLOAT_COMPARE_32 and FLOAT_COMPARE_64: eq, ne, lt, gt, le, ge
+                208 => { r[a] = flag(float::equal32(r[b], r[c])); }
+                209 => { r[a] = flag(!float::equal32(r[b], r[c])); }
+                210 => { r[a] = flag(float::less32(r[b], r[c])); }
+                211 => { r[a] = flag(float::less32(r[c], r[b])); }
+                212 => { r[a] = flag(float::at_most32(r[b], r[c])); }
+                213 => { r[a] = flag(float::at_most32(r[c], r[b])); }
+                214 => { r[a] = flag(float::equal64(r[b], r[c])); }
+                215 => { r[a] = flag(!float::equal64(r[b], r[c])); }
+                216 => { r[a] = flag(float::less64(r[b], r[c])); }
+                217 => { r[a] = flag(float::less64(r[c], r[b])); }
+                218 => { r[a] = flag(float::at_most64(r[b], r[c])); }
+                219 => { r[a] = flag(float::at_most64(r[c], r[b])); }
+                SQRT_32 => { let (x, slow) = float::sqrt32(r[b]); r[a] = x; more = slow; }
+                SQRT_64 => { let (x, slow) = float::sqrt64(r[b]); r[a] = x; more = slow; }
+                F32_F64 => { let (x, slow) = float::demote(r[b]); r[a] = x; more = slow; }
+                F64_F32 => { let (x, slow) = float::promote(r[b]); r[a] = x; more = slow; }
+                F32_I32 => { r[a] = float::from_i32_32(lo(r[b])); }
+                F32_U32 => { r[a] = float::from_u32_32(lo(r[b])); }
+                F64_I32 => { r[a] = float::from_i32_64(lo(r[b])); }
+                F64_U32 => { r[a] = float::from_u32_64(lo(r[b])); }
+                F64_I64 => { r[a] = float::from_i64_64(r[b]); }
+                F64_U64 => { r[a] = float::from_u64_64(r[b]); }
+                F32_I64 => { r[a] = float::from_i64_32(r[b]); }
+                F32_U64 => { r[a] = float::from_u64_32(r[b]); }
+                I32_F64 => { r[a] = float::to_i32(r[b], false)?; }
+                I32_F64_SAT => { r[a] = float::to_i32(r[b], true)?; }
+                CLZ_32 => { r[a] = lo(r[b]).leading_zeros() as u64; }
+                CTZ_32 => { r[a] = lo(r[b]).trailing_zeros() as u64; }
+                ONES_32 => { r[a] = lo(r[b]).count_ones() as u64; }
+                CLZ_64 => { r[a] = r[b].leading_zeros() as u64; }
+                CTZ_64 => { r[a] = r[b].trailing_zeros() as u64; }
+                ONES_64 => { r[a] = r[b].count_ones() as u64; }
+                EXTEND_8_64 => { r[a] = (((r[b] & 0xff) as u8).cast_signed() as i64).cast_unsigned(); }
+                EXTEND_16_64 => { r[a] = (((r[b] & 0xffff) as u16).cast_signed() as i64).cast_unsigned(); }
+                CEIL_64 => { r[a] = float::ceil64(r[b]); }
+                FLOOR_64 => { r[a] = float::floor64(r[b]); }
+                TRUNC_64 => { r[a] = float::trunc64(r[b]); }
+                NEAREST_64 => { r[a] = float::nearest64(r[b]); }
+                CEIL_32 => { r[a] = float::ceil32(r[b]); }
+                FLOOR_32 => { r[a] = float::floor32(r[b]); }
+                TRUNC_32 => { r[a] = float::trunc32(r[b]); }
+                NEAREST_32 => { r[a] = float::nearest32(r[b]); }
+                TRUNCATE => { rare = true; break; }
+                FLOAT_RARE => { rare = true; break; }
                 // `run` does the rest.
                 _ => {
                     *place = Place { now: Frame { f, pc, base }, depth, left };
@@ -937,7 +966,15 @@ fn steps(module: &Module, stack: &mut [u64], frames: &mut [Frame], memory: &mut 
         if left >= entered {
             return Err(INVALID_CODE);
         }
-        if calls {
+        if rare {
+            if pc == 0 || pc > code.len() {
+                return Err(INVALID_CODE);
+            }
+            let i = &code[pc - 1];
+            let (a, b, c) = (i.a as usize, i.b as usize, i.c as usize);
+            let op = (i.v & 0xff) as u8;
+            r[a] = if i.op == TRUNCATE { float::truncate(op, r[b])? } else { float::two(op, r[b], r[c])? };
+        } else if calls {
             if depth >= frames.len() {
                 return Err(CALL_STACK);
             }

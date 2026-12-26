@@ -82,6 +82,7 @@ const BLOCK_BYTES: usize = 16;
 const SUB: u8 = 1;
 const MUL: u8 = 2;
 const AND: u8 = 7;
+const XOR: u8 = 9;
 const SHL: u8 = 10;
 
 /// What the last instruction made allows: nothing, that fuel is added to it (`STEP`), or also that its
@@ -1114,6 +1115,40 @@ fn number(op: u8, b: &mut Builder) -> Result<(), u8> {
         0xc4 => b.unary(EXTEND_32_64, 0),
         0xc0 => b.unary(EXTEND_8_32, 0),
         0xc1 => b.unary(EXTEND_16_32, 0),
+        0x67 => b.unary(CLZ_32, 0),
+        0x68 => b.unary(CTZ_32, 0),
+        0x69 => b.unary(ONES_32, 0),
+        0x79 => b.unary(CLZ_64, 0),
+        0x7a => b.unary(CTZ_64, 0),
+        0x7b => b.unary(ONES_64, 0),
+        0xc2 => b.unary(EXTEND_8_64, 0),
+        0xc3 => b.unary(EXTEND_16_64, 0),
+        0x91 => b.unary(SQRT_32, 0),
+        0x9f => b.unary(SQRT_64, 0),
+        0x8d => b.unary(CEIL_32, 0),
+        0x8e => b.unary(FLOOR_32, 0),
+        0x8f => b.unary(TRUNC_32, 0),
+        0x90 => b.unary(NEAREST_32, 0),
+        0xb4 => b.unary(F32_I64, 0),
+        0xb5 => b.unary(F32_U64, 0),
+        0xba => b.unary(F64_U64, 0),
+        0x9b => b.unary(CEIL_64, 0),
+        0x9c => b.unary(FLOOR_64, 0),
+        0x9d => b.unary(TRUNC_64, 0),
+        0x9e => b.unary(NEAREST_64, 0),
+        0xb2 => b.unary(F32_I32, 0),
+        0xb3 => b.unary(F32_U32, 0),
+        0xb6 => b.unary(F32_F64, 0),
+        0xb7 => b.unary(F64_I32, 0),
+        0xb8 => b.unary(F64_U32, 0),
+        0xb9 => b.unary(F64_I64, 0),
+        0xbb => b.unary(F64_F32, 0),
+        0xaa => b.unary(I32_F64, 0),
+        // abs and neg change only the sign bit, whatever the rest is.
+        0x8b => b.unary(MATH_32K + AND, 0x7fff_ffff),
+        0x8c => b.unary(MATH_32K + XOR, 0x8000_0000),
+        0x99 => b.unary(MATH_64K + AND, 0x7fff_ffff_ffff_ffff),
+        0x9a => b.unary(MATH_64K + XOR, 0x8000_0000_0000_0000),
         // An i32 is kept with zeros above it, and a float as its bits, so these change nothing.
         0xad => { let it = b.pop()?; b.push(it) }
         0xbc => { let it = b.pop()?; b.push(it) }
@@ -1122,7 +1157,7 @@ fn number(op: u8, b: &mut Builder) -> Result<(), u8> {
         0xbf => { let it = b.pop()?; b.push(it) }
         _ => {
             if !is_float(op) {
-                return b.unary(UNARY, op as u64);
+                return Err(INVALID);
             }
             if (op >= 0x5b && op <= 0x66) || (op >= 0x92 && op <= 0x98) || (op >= 0xa0 && op <= 0xa6) {
                 let y = b.pop()?;
@@ -1135,12 +1170,16 @@ fn number(op: u8, b: &mut Builder) -> Result<(), u8> {
                     b.result(FLOAT_32 + (op - 0x92), a, l, r, 0)?;
                 } else if op >= 0xa0 && op <= 0xa3 {
                     b.result(FLOAT_64 + (op - 0xa0), a, l, r, 0)?;
+                } else if op <= 0x60 {
+                    b.result(FLOAT_COMPARE_32 + (op - 0x5b), a, l, r, 0)?;
+                } else if op <= 0x66 {
+                    b.result(FLOAT_COMPARE_64 + (op - 0x61), a, l, r, 0)?;
                 } else {
-                    b.result(FLOAT_2, a, l, r, op as u64)?;
+                    b.result(FLOAT_RARE, a, l, r, op as u64)?;
                 }
                 return b.push_slot();
             }
-            b.unary(FLOAT_1, op as u64)
+            b.unary(TRUNCATE, op as u64)
         }
     }
 }
@@ -1397,7 +1436,7 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
         let Some(sub) = u32_leb(s, pos) else { return Err(MALFORMED) };
         if sub < 8 {
             if live {
-                b.unary(FLOAT_1, 0xE0 + sub as u64)?;
+                if sub == 2 { b.unary(I32_F64_SAT, 0)?; } else { b.unary(TRUNCATE, 0xE0 + sub as u64)?; }
             }
         } else if sub == 8 || sub == 9 {
             let Some(d) = u32_leb(s, pos) else { return Err(MALFORMED) };
