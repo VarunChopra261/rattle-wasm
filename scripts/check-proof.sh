@@ -16,4 +16,5 @@ cmp "$out/wasm" bin/wasm-run-linux-x86_64
 (cd bin && sha256sum -c SHA256SUMS)
 echo "== limit checks"
 python3 tests/limits/run_limits.py "$out/wasm"
+python3 tests/wrapper/run_wrapper.py "$out/wasm"
 echo "proof check passed"

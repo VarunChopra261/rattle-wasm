@@ -10,6 +10,7 @@ tests/spec/get-testsuite.sh
 echo "== official tests"; python3 tests/spec/run_spec.py "$runner" tests/spec/testsuite | tail -1
 echo "== attacks"; python3 tests/attacks/run_attacks.py "$runner" | tail -1
 echo "== limits"; python3 tests/limits/run_limits.py "$runner" | tail -1
+echo "== the wasm-run command"; python3 tests/wrapper/run_wrapper.py "$runner" | tail -1
 echo "== against Wasmtime"; python3 tests/fuzz/differential.py "$runner" ${FUZZ:-2000} 1 | tail -1
 echo "== damaged modules"; python3 tests/fuzz/mutate.py "$runner" ${FUZZ:-2000} 1 | tail -1
 echo "== sample plugins"
