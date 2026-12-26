@@ -1,0 +1,11 @@
+{
+  "name": "rattle-wasm",
+  "version": "0.1.0",
+  "description": "Run .wasm files in a sandbox whose memory isolation is proved, from your coding agent.",
+  "mcpServers": {
+    "rattle-wasm": {
+      "command": "python3",
+      "args": ["${extensionPath}/skills/rattle-wasm/scripts/rattle_wasm.py", "mcp"]
+    }
+  }
+}

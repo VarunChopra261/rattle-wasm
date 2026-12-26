@@ -1,0 +1,12 @@
+{
+  "name": "rattle-wasm",
+  "description": "The rattle-wasm sandbox for coding agents.",
+  "owner": { "name": "Varun Chopra" },
+  "plugins": [
+    {
+      "name": "rattle-wasm",
+      "source": "./agent-plugin",
+      "description": "Run .wasm files in a sandbox whose memory isolation is proved, from your coding agent."
+    }
+  ]
+}

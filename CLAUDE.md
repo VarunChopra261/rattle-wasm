@@ -20,6 +20,6 @@
 
 # Gotchas
 - bin/wasm-run-linux-x86_64 is the verified build. Replace it after a proved rebuild and update its SHA-256 in
-  results/RESULTS.md.
+  results/RESULTS.md. agent-plugin/ carries a copy: see Develop in agent-plugin/README.md.
 - `MaybeNan::new` needs its type spelled out (`MaybeNan::<f32>::new`), or it picks f64.
 - `tools/wasm-run` reads standard input to its end; give it `< /dev/null` when there is no input.

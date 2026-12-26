@@ -1,0 +1,20 @@
+rattle-wasm
+Copyright 2026 Varun Chopra
+
+This product includes files adapted from Rattle (https://github.com/anthropics/rattle), at commit
+3237c1496bb7566637d2bacf51c67d8c984d4e56. Copyright 2026 Anthropic PBC. Licensed under the Apache
+License, Version 2.0. Each adapted file says so in its header, and was changed for this project:
+
+- wasm/src/cli.rt, from examples/zlib/cli/src/lib.rt
+- wasm/specs/Filter.antt, from examples/zlib/cli/specs/Filter.antt
+- wasm/proofs/Events.antt, from examples/zlib/cli/proofs/Events.antt
+- wasm/proofs/Cli.antt, from examples/zlib/cli/proofs/Lib.antt
+- the invariants cli-read_input and cli-write_output in wasm/proofs/Invariants.antt, from
+  examples/zlib/cli/proofs/Invariants.antt
+
+Rattle's NOTICE says that the crates of its examples/zlib take the outline of their theorems from
+lean-zip (https://github.com/kim-em/lean-zip), Copyright 2026 Kim Morrison, licensed under the Apache
+License, Version 2.0.
+
+Rattle's proofs for `main` in wasm/proofs/Lib.antt and the pinned claim in wasm/proofs/Guarantee.antt
+follow the same example, by way of rattle-markdown (Copyright 2026 Varun Chopra).

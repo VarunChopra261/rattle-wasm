@@ -1,0 +1,21 @@
+# Copyright 2026 Varun Chopra
+# SPDX-License-Identifier: Apache-2.0
+# Tests the add-on for coding agents (agent-plugin/), directly and through Docker. One test fails if its
+# copy of the runner differs from bin/'s. The proof itself is checked by proof.yml.
+name: agent-plugin
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - name: Run the tests directly
+        run: python3 agent-plugin/tests/test_rattle_wasm.py
+      - name: Run the tests through Docker
+        run: RATTLE_WASM_BACKEND=docker python3 agent-plugin/tests/test_rattle_wasm.py

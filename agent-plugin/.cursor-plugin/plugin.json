@@ -1,0 +1,10 @@
+{
+  "name": "rattle-wasm",
+  "displayName": "rattle-wasm",
+  "version": "0.1.0",
+  "description": "Run .wasm files in a sandbox whose memory isolation is proved, from your coding agent.",
+  "author": { "name": "Varun Chopra" },
+  "license": "Apache-2.0",
+  "keywords": ["webassembly", "wasm", "sandbox"],
+  "skills": "./skills/"
+}
