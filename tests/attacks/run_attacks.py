@@ -124,11 +124,11 @@ def raw_module(code, results=b"\x00", locals_=b"\x00"):
 
 RAW = [
     ("stack-bomb", "an invalid function that leaves 200 values behind each time it calls itself",
-     raw_module(b"\x41\x00" * 200 + b"\x10\x00"), "trap: value stack exhausted"),
+     raw_module(b"\x41\x00" * 200 + b"\x10\x00"), "module: error: invalid"),
     ("stack-underflow", "an invalid add with nothing on the stack",
-     raw_module(b"\x6a\x1a"), "trap: invalid code"),
+     raw_module(b"\x6a\x1a"), "module: error: invalid"),
     ("result-missing", "an invalid function that says it gives an i32 and gives nothing",
-     raw_module(b"", results=b"\x01\x7f"), "trap: invalid code"),
+     raw_module(b"", results=b"\x01\x7f"), "module: error: invalid"),
     ("huge-local-count", "a function that declares 2^32 - 1 locals",
      raw_module(b"", locals_=b"\x01\xff\xff\xff\xff\x0f\x7f"), "module: error: unsupported feature"),
     ("local-out-of-range", "local.get 1000 in a function with no locals",

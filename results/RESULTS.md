@@ -1,5 +1,76 @@
 # Results
 
+## On branch `faster-runner`
+
+Made on 2026-12-26 with the verified build `bin/wasm-run-linux-x86_64`, SHA-256
+`1d638db00ff507213dd0bf53b68ca67e8bfd21c523057bdc63f8cd80755161fc`. A module's functions are now translated once, when it loads, into
+the runner's own instructions, which name their operands by number instead of passing them over a stack. It is
+still an interpreter that makes no machine code, and the claims that Rattle proves are the same.
+
+| Check | Result |
+|---|---|
+| Proof | every goal proved, in about 25 seconds; 15 planted bugs refused, 6 of them new |
+| Official tests | 20,369 passed, 0 failed, 884 out of scope (as before). Of 1,332 invalid modules, 828 are refused at load, 278 before |
+| Attacks | 42 of 42 contained; three modules with invalid stacks are now refused at load, where they were stopped at run time before |
+| Limit checks | 37 of 37, 8 of them new |
+| Against Wasmtime (seeds 1 and 2) | 20,000 of 20,000 agree, 44,663 calls |
+| Merged instructions against Wasmtime (`tests/fuzz/idioms.py`, seed 1) | 20,000 of 20,000 agree, 240,000 calls. Bugs planted in each of the 13 merged instructions, and in the rules on when to merge, are all found |
+| Damaged modules (seed 1) | 20,000, no failures |
+| Fuel, against the build before | the same count, unit for unit, over 6,000 made-up modules and 14 real add-on runs, with the cost of far places set aside in both |
+| `tools/wasm-run` checks | 20 of 20 |
+| The add-on for coding agents | 19 of 19 of its tests |
+
+### Speed
+
+Processor time in milliseconds for one job in a fresh process, loading included: the fastest of three to five runs, taken in turns
+on one core of a shared cloud machine (Xeon, 2.8 GHz). All five runners gave the same output. Repeated runs of the same row differed by up to about 15%.
+
+| Work | Before | Now | Faster | wasmi 2.0.6 | Now, against wasmi | Wasmtime 52.0.1, compiling it first |
+|---|---|---|---|---|---|---|
+| Sums in a loop (kernel) | 187 | 26 | 7.2 times | 18.5 | 1.42 | 10.2 |
+| Branches (kernel) | 214 | 34 | 6.3 times | 22 | 1.58 | 12.3 |
+| Calls (kernel) | 150 | 29 | 5.2 times | 20 | 1.46 | 9.1 |
+| Calls through a table (kernel) | 55 | 19.1 | 2.9 times | 16.8 | 1.14 | 9.1 |
+| Matrix product, floats (kernel) | 54 | 10.4 | 5.2 times | 8.3 | 1.25 | 7.2 |
+| Copying bytes (kernel) | 207 | 38 | 5.5 times | 22 | 1.70 | 7.8 |
+| SHA-256 of 10 MB (`plugins/`) | 8,899 | 1,286 | 6.9 times | 672 | 1.91 | 97 |
+| Word count of 900 KB (`plugins/`) | 158 | 31 | 5.2 times | 17.5 | 1.75 | 8.8 |
+| Mandelbrot, 400 by 200, floats (`plugins/`) | 625 | 86 | 7.2 times | 50 | 1.72 | 17.7 |
+| Cart discount, 6 lines (Rust) | 3.6 | 3.1 | 1.2 times | 4.7 | 0.66 | 191 |
+| Cart discount, 2,500 lines (Rust) | 164 | 32 | 5.2 times | 22 | 1.47 | 197 |
+| Import of 5,000 products (Rust) | 1,106 | 177 | 6.3 times | 134 | 1.32 | 173 |
+| Fraud check of 2,000 orders (Rust) | 541 | 110 | 4.9 times | 81 | 1.36 | 1,584 |
+| Markdown, 200 KB (Rust) | 499 | 124 | 4.0 times | 90 | 1.38 | 402 |
+| Order email from a template (Rust) | 34 | 18.0 | 1.9 times | 24 | 0.75 | 2,199 |
+| Resizing a photo (Rust) | 3,364 | 436 | 7.7 times | 240 | 1.81 | 1,211 |
+| Resizing a 12-megapixel photo (C) | 3,353 | 441 | 7.6 times | 257 | 1.72 | 952 |
+| A Rhai script on 500 lines (Rust) | 394 | 120 | 3.3 times | 104 | 1.16 | 4,125 |
+| JavaScript in Boa on 500 lines (Rust) | 1,374 | 422 | 3.3 times | 330 | 1.28 | 9,152 |
+| JavaScript in QuickJS on 2,000 lines (C) | 2,915 | 644 | 4.5 times | 483 | 1.33 | 1,823 |
+| SQLite, 50,000 rows (C) | 13,194 | 1,868 | 7.1 times | 1,218 | 1.53 | 2,258 |
+| Shipping label (C) | 35 | 7.4 | 4.7 times | 6.8 | 1.09 | 115 |
+
+Over the 16 real plugins (the rows that aren't kernels), it is 4.6 times faster on average (geometric mean), and takes 1.34 times as
+long as wasmi. It starts faster than wasmi does, so small jobs take less time than there. Wasmtime compiles the module in each of
+these runs; a host that keeps the compiled code pays that once, and then runs heavy work many times faster than any interpreter.
+
+| Start and end of a job | Before | Now |
+|---|---|---|
+| `hello.wasm`, 150 bytes | 0.15 ms | 0.15 ms |
+| Cart discount, 155 KB | 3.4 ms | 2.5 ms |
+| Order email, 1.6 MB | 45 ms, 21 MB of memory | 23 ms, 10 MB |
+| The Boa JavaScript engine, 7 MB | 148 ms, 88 MB | 90 ms, 31 MB |
+
+### What changed besides
+
+- **Fuel.** The same plugins use from 4% less to 0.1% more: code far away is counted by the runner's own instructions, of which there are fewer. The slowest plugin that we could
+  build makes the default fuel last 38 s (76 s before).
+- **New limits.** A function may use 65,535 values in its parameters, locals and stack together, and give 1,000 results. One past either is
+  refused as `too large`. None of the 140 modules that we had at hand and that loaded before, hostile ones aside, is.
+- **Invalid modules.** One whose stack doesn't add up is refused at load (`module: error: invalid`). The trap `value stack exhausted` is gone: running out of
+  stack is `call stack exhausted`.
+- **Memory.** The most that loading took, over 67 shapes of module, is 1,030 MiB (1,036 before).
+
 ## On branch `fix-time-and-memory-limits`
 
 Made on 2026-12-26 with the verified build `bin/wasm-run-linux-x86_64`, SHA-256

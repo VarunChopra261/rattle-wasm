@@ -80,87 +80,80 @@ pub fn fits(id: u8, t: &FuncType) -> bool {
 }
 
 #[total]
-fn lo(v: Option<u64>) -> Result<u32, u8> {
-    match v {
-        Some(x) => Ok((x & 0xffff_ffff) as u32),
-        None => Err(INVALID_CODE),
-    }
-}
-
-#[total]
-fn room(h: &Host<'_>, n: usize) -> Result<(), u8> {
-    if h.out.len() > MAX_OUTPUT || n > MAX_OUTPUT - h.out.len() {
+fn room(out: &Vec<u8>, n: usize) -> Result<(), u8> {
+    if out.len() > MAX_OUTPUT || n > MAX_OUTPUT - out.len() {
         return Err(OUTPUT_LIMIT);
     }
     Ok(())
 }
 
-/// Calls host function `id`, whose `np` arguments are on the stack, and leaves its result there.
+/// Argument i of a call.
 #[total]
-pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usize, stack: &mut Vec<u64>, fuel: &mut u64) -> Result<(), u8>
-    ensures input { h.new.input ≡ h.old.input }
+fn argument(args: &[u64], i: usize) -> Result<u32, u8> {
+    if i < args.len() { Ok((args[i] & 0xffff_ffff) as u32) } else { Err(INVALID_CODE) }
+}
+
+/// Calls host function `id`, whose arguments are the first of `args`, and leaves its result there.
+#[total]
+pub fn call(input: &[u8], out: &mut Vec<u8>, echo: bool, mem: &mut Memory, near: &mut Near, id: u8, args: &mut [u64], fuel: &mut u64) -> Result<(), u8>
     ensures fuel { fuel.new ≤ fuel.old }
 {
+    if args.len() < 1 {
+        return Err(INVALID_CODE);
+    }
     if id == PRINT {
-        let len = lo(stack.pop())?;
-        let ptr = lo(stack.pop())?;
+        let ptr = argument(args, 0)?;
+        let len = argument(args, 1)?;
         let Some(bytes) = mem.read(ptr, 0, len as usize) else { return Err(OUT_OF_BOUNDS) };
         charge(fuel, for_bytes(len as u64))?;
-        near.page(ptr, 0, fuel)?;
-        if h.echo {
-            room(h, bytes.len())?;
+        charge(fuel, near.page(ptr, 0))?;
+        if echo {
+            room(out, bytes.len())?;
             let mut i = 0;
             while i < bytes.len() {
-                h.out.push(bytes[i]);
+                out.push(bytes[i]);
                 i += 1;
             }
         }
         Ok(())
     } else if id == PRINT_I32 {
-        let v = lo(stack.pop())?;
-        if h.echo {
-            room(h, 24)?;
-            text::push_signed(&mut h.out, (v.cast_signed() as i64).cast_unsigned());
-            h.out.push(b'\n');
+        let v = argument(args, 0)?;
+        if echo {
+            room(out, 24)?;
+            text::push_signed(out, (v.cast_signed() as i64).cast_unsigned());
+            out.push(b'\n');
         }
         Ok(())
     } else if id == PRINT_I64 {
-        let Some(v) = stack.pop() else { return Err(INVALID_CODE) };
-        if h.echo {
-            room(h, 24)?;
-            text::push_signed(&mut h.out, v);
-            h.out.push(b'\n');
+        let v = args[0];
+        if echo {
+            room(out, 24)?;
+            text::push_signed(out, v);
+            out.push(b'\n');
         }
         Ok(())
     } else if id == INPUT_LEN {
-        stack.push(h.input.len() as u64 & 0xffff_ffff);
+        args[0] = input.len() as u64 & 0xffff_ffff;
         Ok(())
     } else if id == INPUT_READ {
-        let len = lo(stack.pop())? as usize;
-        let from = lo(stack.pop())? as usize;
-        let dst = lo(stack.pop())?;
-        let have = h.input.len();
+        let dst = argument(args, 0)?;
+        let from = argument(args, 1)? as usize;
+        let len = argument(args, 2)? as usize;
+        let have = input.len();
         let start = if from < have { from } else { have };
         let n = if len < have - start { len } else { have - start };
         if dst as u64 + n as u64 > mem.len() as u64 {
             return Err(OUT_OF_BOUNDS);
         }
         charge(fuel, for_bytes(n as u64))?;
-        near.page(dst, 0, fuel)?;
-        near.place(INPUT, start as u64 >> 12, FAR, fuel)?;
-        if !mem.write(dst, 0, &h.input[start..start + n]) {
+        charge(fuel, near.page(dst, 0))?;
+        charge(fuel, near.place(INPUT, start as u64 >> 12, FAR))?;
+        if !mem.write(dst, 0, &input[start..start + n]) {
             return Err(OUT_OF_BOUNDS);
         }
-        stack.push(n as u64);
+        args[0] = n as u64;
         Ok(())
     } else if id == SPECTEST_PRINT {
-        let mut i = 0;
-        while i < np {
-            if stack.pop().is_none() {
-                return Err(INVALID_CODE);
-            }
-            i += 1;
-        }
         Ok(())
     } else {
         Err(INVALID_CODE)

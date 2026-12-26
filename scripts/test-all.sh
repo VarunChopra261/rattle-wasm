@@ -12,6 +12,7 @@ echo "== attacks"; python3 tests/attacks/run_attacks.py "$runner" | tail -1
 echo "== limits"; python3 tests/limits/run_limits.py "$runner" | tail -1
 echo "== the wasm-run command"; python3 tests/wrapper/run_wrapper.py "$runner" | tail -1
 echo "== against Wasmtime"; python3 tests/fuzz/differential.py "$runner" ${FUZZ:-2000} 1 | tail -1
+echo "== merged instructions against Wasmtime"; python3 tests/fuzz/idioms.py "$runner" ${FUZZ:-2000} 1 | tail -1
 echo "== damaged modules"; python3 tests/fuzz/mutate.py "$runner" ${FUZZ:-2000} 1 | tail -1
 echo "== sample plugins"
 printf 'hello\n' | tools/wasm-run plugins/sha256.wasm --runner "$runner" | grep -q 5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03

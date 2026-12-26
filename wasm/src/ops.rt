@@ -1,0 +1,177 @@
+// Copyright 2026 Varun Chopra
+// SPDX-License-Identifier: Apache-2.0
+
+//! The instructions that the interpreter runs. `compile` makes them out of WebAssembly's when a module is
+//! loaded, and `exec` runs them. WebAssembly's work on a stack; these name their operands. A function's
+//! values are in numbered slots: its parameters, its other locals, and then what WebAssembly's stack
+//! would hold, each value in a slot of its own depth.
+//!
+//! In what follows, [a] is the value in slot `a` (and likewise `b` and `c`), and `v` a number in the
+//! instruction itself: a constant, a memory offset or, for a jump, the index of the instruction to go
+//! on at, in the low 32 bits.
+
+/// One instruction: 16 bytes.
+#[derive(Clone, Copy)]
+pub struct Ins {
+    pub op: u8,
+    /// The fuel it takes: how many of WebAssembly's instructions it stands for, and what those cost more. It
+    /// isn't 0 for one that goes back, calls or returns, so that nothing can run for ever.
+    pub n: u8,
+    pub a: u16,
+    pub b: u16,
+    pub c: u16,
+    pub v: u64,
+}
+
+/// Stop with trap v.
+pub const TRAP: u8 = 0;
+/// Take v units of fuel.
+pub const CHARGE: u8 = 1;
+/// [a] = [b], and [a] = v.
+pub const COPY: u8 = 2;
+pub const CONST: u8 = 3;
+/// Go to v. JUMP_1 first does [a] = [b], and JUMP_N copies c slots from b on to a on.
+pub const JUMP: u8 = 4;
+pub const JUMP_1: u8 = 5;
+pub const JUMP_N: u8 = 6;
+/// Go on min([a], v) instructions further: a jump for each target follows, the default last.
+pub const TABLE: u8 = 7;
+/// Return nothing, [b], or c values from slot b on.
+pub const RETURN: u8 = 8;
+pub const RETURN_1: u8 = 9;
+pub const RETURN_N: u8 = 10;
+/// Call function v of the module's own, an imported function, or the one in the table's slot [b] if its
+/// type is v. The arguments start at slot a, and so do the results.
+pub const CALL: u8 = 11;
+pub const CALL_HOST: u8 = 12;
+pub const CALL_TABLE: u8 = 13;
+/// [a] = [b] if slot v isn't 0, and otherwise [c].
+pub const SELECT: u8 = 14;
+/// [a] = global v, and global v = [a].
+pub const GLOBAL_GET: u8 = 15;
+pub const GLOBAL_SET: u8 = 16;
+/// [a] = the memory's size in pages.
+pub const MEMORY_SIZE: u8 = 17;
+/// memory.grow, copy, fill, init and data.drop: the opcode is v's low byte, the segment is above it, and
+/// the operands start at slot a.
+pub const MEMORY: u8 = 18;
+/// [a] = a function of floats that is rare, by WebAssembly's opcode v: of [b], to an integer, or of [b] and [c].
+pub const TRUNCATE: u8 = 20;
+pub const FLOAT_RARE: u8 = 21;
+
+/// The integer functions of one value that are common. Those of floats that only move bits are copies.
+pub const EQZ_32: u8 = 22;
+pub const EQZ_64: u8 = 23;
+pub const WRAP: u8 = 24;
+pub const EXTEND_8_32: u8 = 25;
+pub const EXTEND_16_32: u8 = 26;
+pub const EXTEND_32_64: u8 = 27;
+
+/// Loads: [a] = what is at [b] + v. The number is how many bits are read, and an S says that they are
+/// extended by their sign, to as many bits as the last number.
+pub const LOAD_8: u8 = 28;
+pub const LOAD_16: u8 = 29;
+pub const LOAD_32: u8 = 30;
+pub const LOAD_64: u8 = 31;
+pub const LOAD_8_S32: u8 = 32;
+pub const LOAD_16_S32: u8 = 33;
+pub const LOAD_8_S64: u8 = 34;
+pub const LOAD_16_S64: u8 = 35;
+pub const LOAD_32_S64: u8 = 36;
+/// Stores: [a] goes to [b] + v. With a K, a constant does: v's high 32 bits, and the offset is the low ones.
+pub const STORE_8: u8 = 37;
+pub const STORE_16: u8 = 38;
+pub const STORE_32: u8 = 39;
+pub const STORE_64: u8 = 40;
+pub const STORE_8K: u8 = 41;
+pub const STORE_16K: u8 = 42;
+pub const STORE_32K: u8 = 43;
+pub const STORE_64K: u8 = 44;
+
+/// Go to v if [a]'s low half isn't 0, or if it is.
+pub const IF: u8 = 45;
+pub const UNLESS: u8 = 46;
+
+/// Pairs in one. [a] = [b], then [c] = [v].
+pub const COPY_2: u8 = 47;
+/// Go to v if the bits of [a] that v's high 32 bits have aren't all 0, or if they are.
+pub const IF_AND: u8 = 48;
+pub const UNLESS_AND: u8 = 49;
+
+/// Comparisons in a jump: go to v if [a] and [b] compare so. The first ten compare 32 bits, the next
+/// ten 64. In the ones after those, v's high 32 bits stand in for [b], with their sign for 64 bits.
+/// Within each ten, the order is WebAssembly's: eq, ne, lt_s, lt_u, gt_s, gt_u, le_s, le_u, ge_s, ge_u.
+pub const IF_32: u8 = 50;
+pub const IF_64: u8 = 60;
+pub const IF_32K: u8 = 70;
+pub const IF_64K: u8 = 80;
+
+/// The integer functions of two values: [a] = [b] op [c], and with a K, [b] op v. First the ten comparisons,
+/// in the order above, then add, sub, mul, div_s, div_u, rem_s, rem_u, and, or, xor, shl, shr_s, shr_u, rotl, rotr.
+pub const COMPARE_32: u8 = 90;
+pub const COMPARE_64: u8 = 100;
+pub const COMPARE_32K: u8 = 110;
+pub const COMPARE_64K: u8 = 120;
+pub const MATH_32: u8 = 130;
+pub const MATH_64: u8 = 145;
+pub const MATH_32K: u8 = 160;
+pub const MATH_64K: u8 = 175;
+
+/// The common functions of two floats, 32 bits and 64: add, sub, mul, div.
+pub const FLOAT_32: u8 = 190;
+pub const FLOAT_64: u8 = 194;
+
+/// More pairs in one, on 32 bits. Loads: [a] = what is at ([b] + [c]) + v.
+pub const LOAD_8X: u8 = 198;
+pub const LOAD_16X: u8 = 199;
+pub const LOAD_32X: u8 = 200;
+pub const LOAD_64X: u8 = 201;
+/// [a] = [b] + [c] * v.
+pub const SCALE_ADD: u8 = 202;
+/// [a] = [b] + v's low half, then [c] += its high half.
+pub const ADD_2: u8 = 203;
+/// [a] += v's high half, then go to v if [a] isn't [b], or isn't 0.
+pub const ADD_IF_NE: u8 = 204;
+pub const ADD_IF: u8 = 205;
+/// [a] = global v += v's high half, and global v = [a] + v's high half: how a function makes room on its
+/// own stack in memory, and gives it back.
+pub const GLOBAL_ADD: u8 = 206;
+pub const GLOBAL_SUM: u8 = 207;
+
+/// Comparisons of floats, 32 bits and 64: eq, ne, lt, gt, le, ge.
+pub const FLOAT_COMPARE_32: u8 = 208;
+pub const FLOAT_COMPARE_64: u8 = 214;
+/// Common functions of one value: square roots, then the conversions that are named by what they
+/// give and what they take.
+pub const SQRT_32: u8 = 220;
+pub const SQRT_64: u8 = 221;
+pub const F32_I32: u8 = 222;
+pub const F32_U32: u8 = 223;
+pub const F64_I32: u8 = 224;
+pub const F64_U32: u8 = 225;
+pub const F64_I64: u8 = 226;
+pub const F32_I64: u8 = 247;
+pub const F32_U64: u8 = 248;
+pub const F64_U64: u8 = 249;
+pub const F32_F64: u8 = 227;
+pub const F64_F32: u8 = 228;
+pub const I32_F64: u8 = 229;
+pub const I32_F64_SAT: u8 = 230;
+/// Counts of bits, 32 and 64: zeros in front, zeros at the end, ones.
+pub const CLZ_32: u8 = 231;
+pub const CTZ_32: u8 = 232;
+pub const ONES_32: u8 = 233;
+pub const CLZ_64: u8 = 234;
+pub const CTZ_64: u8 = 235;
+pub const ONES_64: u8 = 236;
+pub const EXTEND_8_64: u8 = 237;
+pub const EXTEND_16_64: u8 = 238;
+/// Whole numbers next to a float: above, below, nearer to 0, and nearest.
+pub const CEIL_64: u8 = 239;
+pub const FLOOR_64: u8 = 240;
+pub const TRUNC_64: u8 = 241;
+pub const NEAREST_64: u8 = 242;
+pub const CEIL_32: u8 = 243;
+pub const FLOOR_32: u8 = 244;
+pub const TRUNC_32: u8 = 245;
+pub const NEAREST_32: u8 = 246;

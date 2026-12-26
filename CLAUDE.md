@@ -12,8 +12,12 @@
 - `Memory`'s contracts, wasm/specs/ and `main`'s contract are the promise. Guarantee.antt fails if `main`'s claim changes.
 - Every function but `main` and cli.rt's two is `#[total]`. A new `while` loop needs a measure in
   wasm/proofs/Invariants.antt, under the name `MODULE-FUNCTION`.
-- The interpreter never recurses: calls go on `Machine.frames`. Keep it that way, since Rattle doesn't rule out
+- The interpreter never recurses: callers wait in `frames` (`exec::run`). Keep it that way, since Rattle doesn't rule out
   a stack overflow.
+- `exec::steps` runs the common instructions and calls nothing that isn't inlined, so that its state stays in
+  registers. Rare work goes to `exec::other`. Measure before adding a call to it.
+- The proof covers the interpreter for any instructions, not whether `compile.rt` translates rightly. So a new instruction
+  in `ops.rt` or a new merge needs its shape in `tests/fuzz/idioms.py`, and must keep WebAssembly's fuel count.
 - Check bounds at run time (`if i < v.len()`), rather than proving them from invariants, where it is cheap.
 - New files start with `Copyright 2026 Varun Chopra` and `SPDX-License-Identifier: Apache-2.0`. Files adapted from
   Rattle keep Anthropic's header and are listed in NOTICE.

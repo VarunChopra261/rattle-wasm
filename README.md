@@ -47,7 +47,7 @@ Two options limit how long a plugin runs:
 - **`--fuel` limits its work** (default 3 billion units). An instruction costs one unit, and more when it moves
   many bytes or reaches a far part of memory or code ([how it is counted](docs/PROOFS.md#how-fuel-is-counted)).
   The runner itself keeps this limit, and Rattle proves that every call ends within it. It isn't a clock:
-  the default lasts 15 to 25 seconds in ordinary plugins on the machine that wrote this, and about 75 seconds
+  the default lasts 2 to 6 seconds in ordinary plugins on the machine that wrote this, and about 40 seconds
   in the slowest plugin that we could build. The module's start function gets the same fuel as the call.
 - **`--timeout` limits its time** (default 60 seconds, 0 for none). The Python script and Linux keep this limit,
   outside what is proved. The runner writes its output only when the job ends, so a run that is stopped
@@ -68,6 +68,13 @@ A plugin may import these functions from `env`:
 
 `plugins/` has four samples: `hello.wat`, `wordcount.c`, `sha256.rs` and `mandelbrot.c` (floats), with
 `build.sh` to rebuild them.
+
+## How fast it is
+
+It is an interpreter: it makes no machine code. On heavy work, it takes 1.1 to 1.9 times as long as
+[wasmi](https://github.com/wasmi-labs/wasmi) 2.0.6, a widely used interpreter, and up to 13 times as long as Wasmtime 52,
+which compiles a plugin to machine code. A small plugin starts and ends in 0.2 ms, and one of 1.6 MB in about 20 ms.
+[results/RESULTS.md](results/RESULTS.md) has the figures. They are measured, not proved.
 
 ## Use it from a coding agent
 
@@ -104,11 +111,13 @@ saturating float-to-int conversions.
 
 Not supported: reference types (`externref`, `ref.*`, `table.*`), several memories or tables, SIMD,
 threads, exceptions, tail calls, 64-bit memories, and imports from other modules. A module that uses
-them is refused with `unsupported feature`. The runner doesn't validate types ahead of time: it checks
-at run time whatever it relies on, so an invalid module traps or misbehaves inside its box.
+them is refused with `unsupported feature`. When it loads a module, the runner checks that every
+function's stack adds up, wherever its code can be reached, and refuses it as `invalid` if not. It doesn't check that types match: a module that mixes up,
+say, floats and integers may load, and misbehaves inside its box.
 
 Limits: modules up to 128 MiB (the host may set another limit) with up to 16,777,216 instructions in all, up to 50,000 locals per
-function, and blocks that take or give up to 1,000 values each. What a module's parts need once loaded is
+function and 65,535 values in its parameters, locals and stack together, and functions and blocks that give up to 1,000
+values each. What a module's parts need once loaded is
 limited too, so one made of tens of millions of tiny parts is refused. A module past any of these is refused
 with `too large` or `unsupported feature`. The full list, with the run-time limits, is in
 [docs/PROOFS.md](docs/PROOFS.md).
@@ -119,8 +128,9 @@ with `too large` or `unsupported feature`. The full list, with the run-time limi
 |---|---|
 | WebAssembly's official tests, for the supported features | 20,369 pass, 0 fail |
 | Random valid modules, compared with Wasmtime | 20,000 modules, all agree |
+| Functions full of the sequences that the runner merges, compared with Wasmtime | 20,000 modules, all agree |
 | Attack plugins that try to get out | 42 of 42 contained |
-| Limit checks (time, fuel, sizes, loading memory, malformed binaries, input memory) | 29 of 29 pass |
+| Limit checks (time, fuel, sizes, loading memory, malformed binaries, input memory) | 37 of 37 pass |
 | What the `wasm-run` command makes of plugins' output, fake results included, and its time limit | 20 of 20 pass |
 | Damaged and random modules | 20,000 (50,000 on the first build), no crash or hang |
 

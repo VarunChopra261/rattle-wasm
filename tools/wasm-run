@@ -11,7 +11,7 @@ goes to standard output byte for byte, then a line `=> RESULTS` if the call gave
 if the plugin's output didn't end with one). A trap goes to standard error, with exit status 2.
 ARG is a number (an i32), or TYPE:VALUE with TYPE i32, i64, f32 or f64.
 
---fuel limits the work a call may do (default 3 billion units: 15 to 25 seconds in ordinary plugins, and
+--fuel limits the work a call may do (default 3 billion units: 2 to 6 seconds in ordinary plugins, and
 10 MB through the sample SHA-256 plugin needs about 1.6 billion). It counts work, not time: how long a
 unit takes depends on the plugin and the machine (docs/PROOFS.md, How long a unit takes).
 The module's start function, if it has one, gets the same fuel as the call.

@@ -7,7 +7,7 @@
 
 use core::num::MaybeNan;
 use core::num::casts::FloatCast;
-use crate::exec::{INVALID_CODE, OVERFLOW, charge};
+use crate::exec::{INVALID_CODE, OVERFLOW};
 
 /// An invalid conversion to an integer: the float was a NaN.
 pub const BAD_CONVERSION: u8 = 14;
@@ -46,30 +46,34 @@ fn flag(b: bool) -> u64
 
 /// Round to the nearest whole number, ties to even.
 #[total]
-fn nearest32(x: MaybeNan<f32>) -> MaybeNan<f32> {
+#[inline(always)]
+pub fn nearest32(a: u64) -> u64 {
+    let x = f32_of(a);
     let t = x.trunc();
     let d = x - t;
     let half = MaybeNan::<f32>::new(0.5f32);
     if d.abs() == half {
         let two = MaybeNan::<f32>::new(2.0f32);
         let one = MaybeNan::<f32>::new(1.0f32);
-        if (t / two).trunc() * two == t { t } else if x < t { t - one } else { t + one }
+        b32(if (t / two).trunc() * two == t { t } else if x < t { t - one } else { t + one })
     } else {
-        x.round()
+        b32(x.round())
     }
 }
 
 #[total]
-fn nearest64(x: MaybeNan<f64>) -> MaybeNan<f64> {
+#[inline(always)]
+pub fn nearest64(a: u64) -> u64 {
+    let x = f64_of(a);
     let t = x.trunc();
     let d = x - t;
     let half = MaybeNan::<f64>::new(0.5f64);
     if d.abs() == half {
         let two = MaybeNan::<f64>::new(2.0f64);
         let one = MaybeNan::<f64>::new(1.0f64);
-        if (t / two).trunc() * two == t { t } else if x < t { t - one } else { t + one }
+        b64(if (t / two).trunc() * two == t { t } else if x < t { t - one } else { t + one })
     } else {
-        x.round()
+        b64(x.round())
     }
 }
 
@@ -100,67 +104,185 @@ fn minmax64(a: u64, b: u64, is_min: bool) -> u64 {
     if (x < y) == is_min { a } else { b }
 }
 
+/// A rare instruction on two floats, by WebAssembly's opcode.
 #[total]
-fn unary(op: u8, a: u64) -> Result<u64, u8> {
-    let r = if op == 0x8b { a & 0x7fff_ffff }
-    else if op == 0x8c { (a ^ SIGN32 as u64) & 0xffff_ffff }
-    else if op == 0x8d { b32(f32_of(a).ceil()) }
-    else if op == 0x8e { b32(f32_of(a).floor()) }
-    else if op == 0x8f { b32(f32_of(a).trunc()) }
-    else if op == 0x90 { b32(nearest32(f32_of(a))) }
-    else if op == 0x91 { b32(f32_of(a).sqrt()) }
-    else if op == 0x99 { a & !SIGN64 }
-    else if op == 0x9a { a ^ SIGN64 }
-    else if op == 0x9b { b64(f64_of(a).ceil()) }
-    else if op == 0x9c { b64(f64_of(a).floor()) }
-    else if op == 0x9d { b64(f64_of(a).trunc()) }
-    else if op == 0x9e { b64(nearest64(f64_of(a))) }
-    else if op == 0x9f { b64(f64_of(a).sqrt()) }
-    else if op == 0xb2 { let v: MaybeNan<f32> = FloatCast::cast(((a & 0xffff_ffff) as u32).cast_signed()); b32(v) }
-    else if op == 0xb3 { let v: MaybeNan<f32> = FloatCast::cast((a & 0xffff_ffff) as u32); b32(v) }
-    else if op == 0xb4 { let v: MaybeNan<f32> = FloatCast::cast(a.cast_signed()); b32(v) }
-    else if op == 0xb5 { let v: MaybeNan<f32> = FloatCast::cast(a); b32(v) }
-    else if op == 0xb6 { let v: MaybeNan<f32> = FloatCast::cast(f64_of(a)); b32(v) }
-    else if op == 0xb7 { let v: MaybeNan<f64> = FloatCast::cast(((a & 0xffff_ffff) as u32).cast_signed()); b64(v) }
-    else if op == 0xb8 { let v: MaybeNan<f64> = FloatCast::cast((a & 0xffff_ffff) as u32); b64(v) }
-    else if op == 0xb9 { let v: MaybeNan<f64> = FloatCast::cast(a.cast_signed()); b64(v) }
-    else if op == 0xba { let v: MaybeNan<f64> = FloatCast::cast(a); b64(v) }
-    else if op == 0xbb { let v: MaybeNan<f64> = FloatCast::cast(f32_of(a)); b64(v) }
-    else if op == 0xbc || op == 0xbe { a & 0xffff_ffff }
-    else if op == 0xbd || op == 0xbf { a }
-    else { return Err(INVALID_CODE) };
+#[inline(never)]
+pub fn two(op: u8, a: u64, b: u64) -> Result<u64, u8> {
+    let r = match op {
+        0x96 => { minmax32(a, b, true) }
+        0x97 => { minmax32(a, b, false) }
+        0x98 => { (a & 0x7fff_ffff) | (b & SIGN32 as u64) }
+        0xa4 => { minmax64(a, b, true) }
+        0xa5 => { minmax64(a, b, false) }
+        0xa6 => { (a & !SIGN64) | (b & SIGN64) }
+        _ => { return Err(INVALID_CODE) }
+    };
     Ok(r)
 }
 
 #[total]
-fn binary(op: u8, a: u64, b: u64) -> Result<u64, u8> {
-    let r = if op >= 0x5b && op <= 0x60 {
-        let x = f32_of(a);
-        let y = f32_of(b);
-        flag(if op == 0x5b { x == y } else if op == 0x5c { x != y } else if op == 0x5d { x < y }
-            else if op == 0x5e { x > y } else if op == 0x5f { x <= y } else { x >= y })
-    } else if op >= 0x61 && op <= 0x66 {
-        let x = f64_of(a);
-        let y = f64_of(b);
-        flag(if op == 0x61 { x == y } else if op == 0x62 { x != y } else if op == 0x63 { x < y }
-            else if op == 0x64 { x > y } else if op == 0x65 { x <= y } else { x >= y })
-    }
-    else if op == 0x92 { b32(f32_of(a) + f32_of(b)) }
-    else if op == 0x93 { b32(f32_of(a) - f32_of(b)) }
-    else if op == 0x94 { b32(f32_of(a) * f32_of(b)) }
-    else if op == 0x95 { b32(f32_of(a) / f32_of(b)) }
-    else if op == 0x96 { minmax32(a, b, true) }
-    else if op == 0x97 { minmax32(a, b, false) }
-    else if op == 0x98 { (a & 0x7fff_ffff) | (b & SIGN32 as u64) }
-    else if op == 0xa0 { b64(f64_of(a) + f64_of(b)) }
-    else if op == 0xa1 { b64(f64_of(a) - f64_of(b)) }
-    else if op == 0xa2 { b64(f64_of(a) * f64_of(b)) }
-    else if op == 0xa3 { b64(f64_of(a) / f64_of(b)) }
-    else if op == 0xa4 { minmax64(a, b, true) }
-    else if op == 0xa5 { minmax64(a, b, false) }
-    else if op == 0xa6 { (a & !SIGN64) | (b & SIGN64) }
-    else { return Err(INVALID_CODE) };
-    Ok(r)
+#[inline(always)]
+pub fn equal32(a: u64, b: u64) -> bool {
+    f32_of(a) == f32_of(b)
+}
+
+#[total]
+#[inline(always)]
+pub fn less32(a: u64, b: u64) -> bool {
+    f32_of(a) < f32_of(b)
+}
+
+#[total]
+#[inline(always)]
+pub fn at_most32(a: u64, b: u64) -> bool {
+    f32_of(a) <= f32_of(b)
+}
+
+#[total]
+#[inline(always)]
+pub fn equal64(a: u64, b: u64) -> bool {
+    f64_of(a) == f64_of(b)
+}
+
+#[total]
+#[inline(always)]
+pub fn less64(a: u64, b: u64) -> bool {
+    f64_of(a) < f64_of(b)
+}
+
+#[total]
+#[inline(always)]
+pub fn at_most64(a: u64, b: u64) -> bool {
+    f64_of(a) <= f64_of(b)
+}
+
+#[total]
+#[inline(always)]
+pub fn sqrt32(a: u64) -> (u64, u64) {
+    (b32(f32_of(a).sqrt()), if is_subnormal32(a) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn sqrt64(a: u64) -> (u64, u64) {
+    (b64(f64_of(a).sqrt()), if is_subnormal64(a) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn demote(a: u64) -> (u64, u64) {
+    let v: MaybeNan<f32> = FloatCast::cast(f64_of(a));
+    let r = b32(v);
+    (r, if is_subnormal64(a) || is_subnormal32(r) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn promote(a: u64) -> (u64, u64) {
+    let v: MaybeNan<f64> = FloatCast::cast(f32_of(a));
+    (b64(v), if is_subnormal32(a) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn from_i32_32(a: u32) -> u64 {
+    let v: MaybeNan<f32> = FloatCast::cast(a.cast_signed());
+    b32(v)
+}
+
+#[total]
+#[inline(always)]
+pub fn from_u32_32(a: u32) -> u64 {
+    let v: MaybeNan<f32> = FloatCast::cast(a);
+    b32(v)
+}
+
+#[total]
+#[inline(always)]
+pub fn from_i32_64(a: u32) -> u64 {
+    let v: MaybeNan<f64> = FloatCast::cast(a.cast_signed());
+    b64(v)
+}
+
+#[total]
+#[inline(always)]
+pub fn from_u32_64(a: u32) -> u64 {
+    let v: MaybeNan<f64> = FloatCast::cast(a);
+    b64(v)
+}
+
+#[total]
+#[inline(always)]
+pub fn from_i64_64(a: u64) -> u64 {
+    let v: MaybeNan<f64> = FloatCast::cast(a.cast_signed());
+    b64(v)
+}
+
+#[total]
+#[inline(always)]
+pub fn ceil64(a: u64) -> u64 {
+    b64(f64_of(a).ceil())
+}
+
+#[total]
+#[inline(always)]
+pub fn floor64(a: u64) -> u64 {
+    b64(f64_of(a).floor())
+}
+
+#[total]
+#[inline(always)]
+pub fn trunc64(a: u64) -> u64 {
+    b64(f64_of(a).trunc())
+}
+
+#[total]
+#[inline(always)]
+pub fn ceil32(a: u64) -> u64 {
+    b32(f32_of(a).ceil())
+}
+
+#[total]
+#[inline(always)]
+pub fn floor32(a: u64) -> u64 {
+    b32(f32_of(a).floor())
+}
+
+#[total]
+#[inline(always)]
+pub fn trunc32(a: u64) -> u64 {
+    b32(f32_of(a).trunc())
+}
+
+#[total]
+#[inline(always)]
+pub fn from_u64_64(a: u64) -> u64 {
+    let v: MaybeNan<f64> = FloatCast::cast(a);
+    b64(v)
+}
+
+#[total]
+#[inline(always)]
+pub fn from_i64_32(a: u64) -> u64 {
+    let v: MaybeNan<f32> = FloatCast::cast(a.cast_signed());
+    b32(v)
+}
+
+#[total]
+#[inline(always)]
+pub fn from_u64_32(a: u64) -> u64 {
+    let v: MaybeNan<f32> = FloatCast::cast(a);
+    b32(v)
+}
+
+/// `i32.trunc_f64_s`, or `i32.trunc_sat_f64_s`.
+#[total]
+#[inline(always)]
+pub fn to_i32(a: u64, saturate: bool) -> Result<u64, u8> {
+    let x = f64_of(a);
+    convert(x, -2147483649.0, 2147483648.0, saturate)?;
+    let v: i32 = FloatCast::cast(x);
+    Ok(v.cast_unsigned() as u64)
 }
 
 /// Whether a float conversion to an integer fits: the float, as an f64, lies in (low, high).
@@ -178,9 +300,10 @@ fn convert(x: MaybeNan<f64>, low: f64, high: f64, saturate: bool) -> Result<(), 
     Ok(())
 }
 
-/// Float to integer: the trapping forms (0xa8 to 0xb1) and the saturating ones (0xE0 to 0xE7).
+/// Float to integer, by WebAssembly's opcode: the trapping forms (0xa8 to 0xb1) and the saturating ones (0xE0 to 0xE7).
 #[total]
-fn truncate(op: u8, a: u64) -> Result<u64, u8> {
+#[inline(never)]
+pub fn truncate(op: u8, a: u64) -> Result<u64, u8> {
     let sat = op >= 0xE0;
     let k = if sat { op.wrapping_sub(0xE0) } else if op <= 0xab { op.wrapping_sub(0xa8) } else { op.wrapping_sub(0xaa) };
     // k: 0 i32 from f32 signed, 1 unsigned, 2 i32 from f64 signed, 3 unsigned, 4..7 the same to i64.
@@ -209,7 +332,7 @@ fn truncate(op: u8, a: u64) -> Result<u64, u8> {
     Ok(r)
 }
 
-/// Whether `float::run` runs this instruction.
+/// Whether this is a float instruction, for `one` or `two`.
 #[total]
 pub fn is_float(op: u8) -> bool {
     (op >= 0x5b && op <= 0x66) || (op >= 0x8b && op <= 0xa6) || (op >= 0xa8 && op <= 0xab)
@@ -230,39 +353,60 @@ fn is_subnormal64(bits: u64) -> bool {
     bits & 0x7ff0_0000_0000_0000 == 0 && bits & 0x000f_ffff_ffff_ffff != 0
 }
 
+/// The common ones follow, which the interpreter runs without looking for the opcode again. Each that can
+/// be slow gives its result and what it costs more.
 #[total]
-pub fn run(stack: &mut Vec<u64>, op: u8, fuel: &mut u64) -> Result<(), u8>
-    ensures fuel { fuel.new ≤ fuel.old }
-{
-    let two = (op >= 0x5b && op <= 0x66) || (op >= 0x92 && op <= 0x98) || (op >= 0xa0 && op <= 0xa6);
-    let r = if two {
-        let Some(b) = stack.pop() else { return Err(INVALID_CODE) };
-        let Some(a) = stack.pop() else { return Err(INVALID_CODE) };
-        let r = binary(op, a, b)?;
-        // A sum is slow only where its result is subnormal, a product or quotient where any of the three is.
-        let slow = if op == 0xa0 || op == 0xa1 { is_subnormal64(r) }
-            else if op == 0xa2 || op == 0xa3 { is_subnormal64(a) || is_subnormal64(b) || is_subnormal64(r) }
-            else if op == 0x92 || op == 0x93 { is_subnormal32(r) }
-            else if op == 0x94 || op == 0x95 { is_subnormal32(a) || is_subnormal32(b) || is_subnormal32(r) }
-            else { false };
-        if slow {
-            charge(fuel, SUBNORMAL)?;
-        }
-        r
-    } else {
-        let Some(a) = stack.pop() else { return Err(INVALID_CODE) };
-        if (op >= 0xa8 && op <= 0xab) || (op >= 0xae && op <= 0xb1) || op >= 0xE0 {
-            truncate(op, a)?
-        } else {
-            let r = unary(op, a)?;
-            if (op == 0x91 && is_subnormal32(a)) || (op == 0x9f && is_subnormal64(a))
-                || (op == 0xb6 && (is_subnormal64(a) || is_subnormal32(r))) || (op == 0xbb && is_subnormal32(a)) {
-                charge(fuel, SUBNORMAL)?;
-            }
-            r
-        }
-    };
-    // One value was popped at least, so there is room for one.
-    stack.push(r);
-    Ok(())
+#[inline(always)]
+pub fn add64(a: u64, b: u64) -> (u64, u64) {
+    let r = b64(f64_of(a) + f64_of(b));
+    (r, if is_subnormal64(r) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn sub64(a: u64, b: u64) -> (u64, u64) {
+    let r = b64(f64_of(a) - f64_of(b));
+    (r, if is_subnormal64(r) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn mul64(a: u64, b: u64) -> (u64, u64) {
+    let r = b64(f64_of(a) * f64_of(b));
+    (r, if is_subnormal64(a) || is_subnormal64(b) || is_subnormal64(r) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn div64(a: u64, b: u64) -> (u64, u64) {
+    let r = b64(f64_of(a) / f64_of(b));
+    (r, if is_subnormal64(a) || is_subnormal64(b) || is_subnormal64(r) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn add32(a: u64, b: u64) -> (u64, u64) {
+    let r = b32(f32_of(a) + f32_of(b));
+    (r, if is_subnormal32(r) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn sub32(a: u64, b: u64) -> (u64, u64) {
+    let r = b32(f32_of(a) - f32_of(b));
+    (r, if is_subnormal32(r) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn mul32(a: u64, b: u64) -> (u64, u64) {
+    let r = b32(f32_of(a) * f32_of(b));
+    (r, if is_subnormal32(a) || is_subnormal32(b) || is_subnormal32(r) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn div32(a: u64, b: u64) -> (u64, u64) {
+    let r = b32(f32_of(a) / f32_of(b));
+    (r, if is_subnormal32(a) || is_subnormal32(b) || is_subnormal32(r) { SUBNORMAL } else { 0 })
 }

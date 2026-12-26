@@ -23,7 +23,11 @@ How the pieces fit: a plugin is data that the interpreter reads, and Rattle prov
 of undefined behaviour, so nothing a plugin does can reach memory except through the interpreter's own
 code. That code touches the plugin's bytes only through `Memory`, whose contracts say exactly which
 bytes each access reads or writes. The plugin's other state (its value stack, locals, globals) lives in
-the interpreter's own vectors, bounds-checked like everything else.
+the interpreter's own vectors, and every access to them is proved to be within bounds.
+
+A module's functions are translated once, when it loads, into the runner's own instructions, 16 bytes each, which name
+their operands by number (`wasm/src/ops.rt`). An operand is one of 65,536 slots, numbered by 16 bits, and a call always
+sees 65,536 slots, so the proof needs no check at run time for it. This is still an interpreter: no machine code is made.
 
 **What the proofs assume.** Rattle's trusted base: its proof checker, front end, models of x86 and
 Linux, and the standard library's contracts (see Rattle's `docs/THREAT_MODEL.md`). Rattle's runtime
@@ -42,18 +46,22 @@ Each of these bugs was planted in a copy of the code, and Rattle refused to buil
 | `read` adds the address and offset with 32-bit wrapping | `Memory::read`'s contract |
 | `copy` also changes byte 0 | `Memory::copy`'s contract |
 | `grow` adds one byte too many | `Memory::grow`'s contract |
-| `local.get` without its bounds check | `exec::step` (index out of bounds) |
-| `call_indirect` without the table's bounds check | `exec::step` |
-| the interpreter's loop without a fuel limit | `exec::invoke` (no measure falls) |
+| the slots that a call sees are one fewer than an instruction can name | `exec::steps` (index out of bounds) |
+| a call whose slots start past the end of the stack | `exec::steps` |
+| `global.get` without its bounds check | `exec::steps` |
+| `call_indirect` without the table's bounds check | `exec::find` |
+| instructions that take no fuel | `exec::steps` (no measure falls) |
+| a jump back that took no fuel | `exec::steps` (no measure falls) |
 | `charge` adds the fuel it should take away | `exec::charge`'s contract |
-| reaching a far page gives fuel instead of taking it | `Near::page`'s contract |
+| jumping to far code gives fuel instead of taking it | `exec::steps` |
 | `take` grants memory without taking it from the allowance, or adds it | `module::take`'s contract |
-| `step` without its promise that fuel only goes down | `exec::invoke` (no measure falls) |
+| `run` goes on without checking that the last stretch took fuel | `exec::run` (no measure falls) |
 | `Guarantee.antt` claims that `main` may panic | `Guarantee.antt` |
 
-One more planted change built fine, as it should: dropping the check that a local's index is below
-the function's count of locals. The access is still bounds-checked on the stack, so it can't escape;
-it would only let an invalid module read its own stack.
+What the proof doesn't cover, by design: whether the compiler (`compile.rt`) translates a function rightly. If it
+named a wrong slot, a plugin would compute a wrong result, but only from its own values: the interpreter proves
+its own safety for any instructions whatever, and trusts nothing that the compiler did. Right translation is
+tested, below.
 
 ## Tested only
 
@@ -61,6 +69,7 @@ it would only let an invalid module read its own stack.
 |---|---|---|
 | It runs WebAssembly as the spec says | WebAssembly's official tests for the supported features (`tests/spec/run_spec.py`) | see `results/RESULTS.md` |
 | It agrees with a mature runtime | random valid modules from `wasm-tools smith`, compared with Wasmtime (`tests/fuzz/differential.py`) | see `results/RESULTS.md` |
+| What the compiler merges still does what its parts did | made-up functions full of the sequences that it merges, compared with Wasmtime (`tests/fuzz/idioms.py`) | see `results/RESULTS.md` |
 | Escape attempts are contained | 42 attack plugins, each followed by a checksum of the whole memory (`tests/attacks/run_attacks.py`) | all contained |
 | Damaged modules can't crash or hang it | flipped, inserted, deleted and cut bytes, and noise (`tests/fuzz/mutate.py`) | no crash, no hang |
 
@@ -79,39 +88,42 @@ Two more costs are for work that is slow without moving much:
 
 - **Far places.** A processor reads what it used lately in a nanosecond or so, and anything else from main
   memory about a hundred times slower. So the interpreter remembers what a call used lately: 256 pages of
-  4 KiB of the plugin's memory, and 256 other places (functions, stretches of 128 instructions, table slots,
-  globals, `br_table` lists, segments, input). Reaching any other costs 16 units more, or 32 for a function, a
+  4 KiB of the plugin's memory, and 256 other places (functions, stretches of 256 of the runner's own instructions, table slots,
+  globals, segments, input). Reaching any other costs 16 units more, or 32 for a function, a
   table slot or a segment. Reading on in order costs this once per page. What is remembered depends only on
   what the plugin does, so the same call always costs the same.
 - **Subnormal floats.** Processors can be tens of times slower with numbers this close to zero, so a sum,
   product, quotient, square root or conversion that meets one costs 8 units more.
 
-**Proved:** every call ends within its fuel, and fuel only goes down (`exec::charge`'s contract, and the
-`fuel` clause on `step`, `call`, `enter`, `ret`, `branch`, `jump`, `memory_op`, `float::run`, `host::call`,
-`Near::page` and `Near::place`).
+The count is WebAssembly's, whatever the runner merges: an instruction of the runner's own costs what those that it
+stands for cost, and one that needs no work, like `nop`, still costs its unit. When a run is about to end for want of fuel, it can
+stop a few instructions early, because the cost of a sequence that nothing can jump into is taken at once.
+
+**Proved:** every call ends within its fuel, and fuel only goes down (`exec::charge`'s contract, and what `exec::steps`,
+`enter`, `other`, `find`, `bulk`, `call_host` and `host::call` promise).
 
 ### How long a unit takes
 
 **Measured, not proved.** The proof knows nothing of clocks, and the proved program can't read one. On the
 machine that wrote this (Xeon, 2.8 GHz, otherwise idle), in nanoseconds of processor time per unit:
 
-| Plugin | Before | Now |
+| Plugin | Interpreter before | Now |
 |---|---|---|
-| Real add-ons (carts, spreadsheets, photos, SQLite, two JavaScript engines) | 5 to 9 | 5 to 9 |
-| Plain loops of one instruction | 3 to 11 | 3 to 11 |
-| Calls of a small function, over and over | 14 to 18 | 10 to 12 |
-| Products and quotients of subnormal floats | 27 | 6 |
-| Loads that follow a random path through 64 MiB, or 256 MiB | 117, 156 | 7, 12 |
-| Calls of a million functions in random order; the same through a table, each with its own type | 102, 147 | 5, 4 |
-| Jumps over 30 instructions, all through a function of 6 million | 37 | 15 |
-| Growing the memory a page at a time | 14 to 16 | 14 to 16 |
-| **The slowest found:** a random path through 1 MiB, by a million different load instructions in turn | 26 | 23 |
+| Real add-ons (carts, spreadsheets, photos, SQLite, two JavaScript engines), once loaded | 5 to 9 | 0.8 to 2 |
+| Plain loops of one instruction | 3 to 11 | 0.5 to 4 |
+| Calls of a small function, over and over | 10 to 12 | 3 |
+| Loads that follow a random path through 64 MiB, or 256 MiB | 7, 12 | 8, 8 |
+| Calls of a million functions in random order; the same through a table, each with its own type | 5, 4 | 4, 4 |
+| Filling or copying a few bytes, or calling the host, over and over | 9 to 13 | 5 to 12 |
+| Growing the memory, a page or 100 pages at a time (this ends when the memory is full) | 14, 24 | 14, 24 |
+| A random path through 1 MiB, by a million different load instructions in turn | 23 | 10 |
+| **The slowest found:** 100,000 different roundings, minima and maxima of floats in random order | 22 | 13 |
 
-Each figure is the fastest of three runs. The machine was a shared one in the cloud, and single runs of some of these
+Each figure is the fastest of two or three runs. The machine was a shared one in the cloud, and single runs of some of these
 took up to twice as long.
 
-With the default fuel of 3 billion units, the slowest plugin in this table ran for 76 seconds, and the random path
-through 64 MiB for 23. Before far places cost more, that fuel would have lasted some of them 350 to 470 seconds. Another machine, or a busy one, can be slower, and a worse plugin than
+With the default fuel of 3 billion units, the slowest plugin in this table ran for 38 seconds, and the random path
+through 64 MiB for 25. Another machine, or a busy one, can be slower, and a worse plugin than
 ours may exist. So fuel is a limit on work that keeps time within a small factor, and **the limit on time is a
 clock**:
 
@@ -132,7 +144,9 @@ times the time of a plain loop with the same fuel.
 | Time | `tools/wasm-run --timeout`, default 60 s; kept by the Python script and Linux, not proved | `trap: timed out`, with none of the plugin's output, since the runner writes it only when the job ends |
 | Memory | the module's maximum, or the host's cap in pages (`--pages`), whichever is less | `memory.grow` gives -1 |
 | Calls in progress | 20,000 | trap `call stack exhausted` |
-| Values on the stack | 1,048,576 | trap `value stack exhausted` (or `call stack exhausted` on a call) |
+| Parameters, locals and stack of all the calls in progress | 1,048,576 values below the last call | trap `call stack exhausted` |
+| Parameters, locals and the deepest stack of one function | 65,535 values | module refused (`too large`) |
+| Results of a function | 1,000 | module refused (`too large`) |
 | Output | 64 MiB | trap `output limit reached` |
 | Module size | 128 MiB by default; the job may set another, up to 4 GiB (`--max-module-mib`) | module refused (`too large`) |
 | Memory for decoding a module | 768 MiB, plus the module's size; with the module itself, 1 GiB at the default size limit | module refused (`too large`), before that memory is taken |
@@ -148,7 +162,7 @@ its own size in memory plus what the plugin uses.
 
 ## The memory that loading takes
 
-A module's parts take more room decoded than in the file: an empty function is 4 bytes there and about 104
+A module's parts take more room decoded than in the file: an empty function is 4 bytes there and about 64
 here. So decoding has an allowance of 768 MiB plus the module's size, and pays for every list and record out
 of it before allocating it (`module::take`). A module that would need more is refused as `too large`. With the
 module itself, loading takes at most twice the module's size plus 768 MiB: 1 GiB at the default limit of
@@ -156,24 +170,24 @@ module itself, loading takes at most twice the module's size plus 768 MiB: 1 GiB
 module took 4.9 GiB.
 
 **Proved:** the allowance is never overdrawn (`module::take`). **Measured, not proved:** that what is paid
-matches what the heap uses. We built 57 shapes of module out of as many tiny or awkward parts as would load
+matches what the heap uses. We built 67 shapes of module out of as many tiny or awkward parts as would load
 (functions, types, segments, exports, globals, imports, nested blocks, `br_table` lists), each made up to
 128 MiB, and searched for the largest of each that loads. The highest peak of the whole process, loaded or
-refused, was 1,036 MiB. By the size limit that a host sets, the most that the nine heaviest shapes took:
+refused, was 1,030 MiB. By the size limit that a host sets, the most that the 14 heaviest shapes took:
 
 | Module size limit | Highest peak |
 |---|---|
-| 1 MiB | 52 MiB |
-| 8 MiB | 253 MiB |
-| 16 MiB | 503 MiB |
+| 1 MiB | 26 MiB |
+| 8 MiB | 204 MiB |
+| 16 MiB | 408 MiB |
 | 32 MiB | 816 MiB |
-| 64 MiB | 898 MiB |
-| 128 MiB (the default) | 1,036 MiB |
+| 64 MiB | 904 MiB |
+| 128 MiB (the default) | 1,030 MiB |
 
 Published modules are nowhere near this: of 530 that we collected (npm packages, plugins,
-language runtimes), 3 are past the limit on instructions, as before, and by calculation the largest of the
-others needs about 490 of the 809 MiB that it is allowed.
+language runtimes), 3 are past the limit on instructions, as before, and by calculation with the earlier runner, whose code took
+more room, the largest of the others needed about 490 of the 809 MiB that it is allowed.
 
 What runs after loading comes on top: the plugin's own memory (`--pages`; while it grows, the old copy is held
-too), 8 MiB of table, up to 64 MiB of output (128 MiB while it grows), and about 35 MiB of stacks. Running
+too), 8 MiB of table, up to 64 MiB of output (128 MiB while it grows), and up to 9 MiB of stacks. Running
 out of memory aborts the runner, as any program can; it doesn't let a plugin out of its box.

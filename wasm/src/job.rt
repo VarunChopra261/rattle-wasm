@@ -59,7 +59,6 @@ pub fn trap_message(code: u8) -> &'static [u8] {
     else if code == exec::UNINITIALIZED { b"uninitialized element" }
     else if code == exec::SIGNATURE { b"indirect call type mismatch" }
     else if code == exec::CALL_STACK { b"call stack exhausted" }
-    else if code == exec::VALUE_STACK { b"value stack exhausted" }
     else if code == exec::FUEL { b"out of fuel" }
     else if code == exec::TABLE_BOUNDS { b"out of bounds table access" }
     else if code == exec::OUTPUT_LIMIT { b"output limit reached" }
@@ -135,7 +134,8 @@ fn invoke(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) ->
         push_str(&mut h.out, b"error: wrong arguments\n");
         return true;
     }
-    match exec::invoke(inst, h, f, &args, fuel) {
+    let gives = inst.module.types[t].results.len();
+    match exec::invoke(inst, h, f, &args, gives, fuel) {
         Ok(results) => {
             if t >= inst.module.types.len() {
                 trap(&mut h.out, exec::INVALID_CODE);
@@ -227,7 +227,7 @@ pub fn run(job: &[u8]) -> Vec<u8> {
     };
     let mut h = Host { input, out, echo: flags & 1 != 0 };
     if let Some(f) = start {
-        if let Err(code) = exec::invoke(&mut inst, &mut h, f, &[], start_fuel) {
+        if let Err(code) = exec::invoke(&mut inst, &mut h, f, &[], 0, start_fuel) {
             push_str(&mut h.out, b"module: ");
             trap(&mut h.out, code);
             let Host { input: _, out, echo: _ } = h;
