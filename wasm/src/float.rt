@@ -209,7 +209,7 @@ fn truncate(op: u8, a: u64) -> Result<u64, u8> {
     Ok(r)
 }
 
-/// Whether `float::run` runs this instruction.
+/// Whether this is a float instruction, for `one` or `two`.
 #[total]
 pub fn is_float(op: u8) -> bool {
     (op >= 0x5b && op <= 0x66) || (op >= 0x8b && op <= 0xa6) || (op >= 0xa8 && op <= 0xab)
@@ -230,39 +230,94 @@ fn is_subnormal64(bits: u64) -> bool {
     bits & 0x7ff0_0000_0000_0000 == 0 && bits & 0x000f_ffff_ffff_ffff != 0
 }
 
+/// An instruction on one float, by WebAssembly's opcode.
 #[total]
-pub fn run(stack: &mut Vec<u64>, op: u8, fuel: &mut u64) -> Result<(), u8>
+pub fn one(op: u8, a: u64, fuel: &mut u64) -> Result<u64, u8>
     ensures fuel { fuel.new ≤ fuel.old }
 {
-    let two = (op >= 0x5b && op <= 0x66) || (op >= 0x92 && op <= 0x98) || (op >= 0xa0 && op <= 0xa6);
-    let r = if two {
-        let Some(b) = stack.pop() else { return Err(INVALID_CODE) };
-        let Some(a) = stack.pop() else { return Err(INVALID_CODE) };
-        let r = binary(op, a, b)?;
-        // A sum is slow only where its result is subnormal, a product or quotient where any of the three is.
-        let slow = if op == 0xa0 || op == 0xa1 { is_subnormal64(r) }
-            else if op == 0xa2 || op == 0xa3 { is_subnormal64(a) || is_subnormal64(b) || is_subnormal64(r) }
-            else if op == 0x92 || op == 0x93 { is_subnormal32(r) }
-            else if op == 0x94 || op == 0x95 { is_subnormal32(a) || is_subnormal32(b) || is_subnormal32(r) }
-            else { false };
-        if slow {
-            charge(fuel, SUBNORMAL)?;
-        }
-        r
-    } else {
-        let Some(a) = stack.pop() else { return Err(INVALID_CODE) };
-        if (op >= 0xa8 && op <= 0xab) || (op >= 0xae && op <= 0xb1) || op >= 0xE0 {
-            truncate(op, a)?
-        } else {
-            let r = unary(op, a)?;
-            if (op == 0x91 && is_subnormal32(a)) || (op == 0x9f && is_subnormal64(a))
-                || (op == 0xb6 && (is_subnormal64(a) || is_subnormal32(r))) || (op == 0xbb && is_subnormal32(a)) {
-                charge(fuel, SUBNORMAL)?;
-            }
-            r
-        }
-    };
-    // One value was popped at least, so there is room for one.
-    stack.push(r);
-    Ok(())
+    if (op >= 0xa8 && op <= 0xab) || (op >= 0xae && op <= 0xb1) || op >= 0xE0 {
+        return truncate(op, a);
+    }
+    let r = unary(op, a)?;
+    if (op == 0x91 && is_subnormal32(a)) || (op == 0x9f && is_subnormal64(a))
+        || (op == 0xb6 && (is_subnormal64(a) || is_subnormal32(r))) || (op == 0xbb && is_subnormal32(a)) {
+        charge(fuel, SUBNORMAL)?;
+    }
+    Ok(r)
+}
+
+/// An instruction on two floats.
+#[total]
+pub fn two(op: u8, a: u64, b: u64, fuel: &mut u64) -> Result<u64, u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    let r = binary(op, a, b)?;
+    // A sum is slow only where its result is subnormal, a product or quotient where any of the three is.
+    let slow = if op == 0xa0 || op == 0xa1 { is_subnormal64(r) }
+        else if op == 0xa2 || op == 0xa3 { is_subnormal64(a) || is_subnormal64(b) || is_subnormal64(r) }
+        else if op == 0x92 || op == 0x93 { is_subnormal32(r) }
+        else if op == 0x94 || op == 0x95 { is_subnormal32(a) || is_subnormal32(b) || is_subnormal32(r) }
+        else { false };
+    if slow {
+        charge(fuel, SUBNORMAL)?;
+    }
+    Ok(r)
+}
+
+/// The common ones, which the interpreter runs without looking for the opcode again. Each gives its result
+/// and what it costs more.
+#[total]
+#[inline(always)]
+pub fn add64(a: u64, b: u64) -> (u64, u64) {
+    let r = b64(f64_of(a) + f64_of(b));
+    (r, if is_subnormal64(r) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn sub64(a: u64, b: u64) -> (u64, u64) {
+    let r = b64(f64_of(a) - f64_of(b));
+    (r, if is_subnormal64(r) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn mul64(a: u64, b: u64) -> (u64, u64) {
+    let r = b64(f64_of(a) * f64_of(b));
+    (r, if is_subnormal64(a) || is_subnormal64(b) || is_subnormal64(r) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn div64(a: u64, b: u64) -> (u64, u64) {
+    let r = b64(f64_of(a) / f64_of(b));
+    (r, if is_subnormal64(a) || is_subnormal64(b) || is_subnormal64(r) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn add32(a: u64, b: u64) -> (u64, u64) {
+    let r = b32(f32_of(a) + f32_of(b));
+    (r, if is_subnormal32(r) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn sub32(a: u64, b: u64) -> (u64, u64) {
+    let r = b32(f32_of(a) - f32_of(b));
+    (r, if is_subnormal32(r) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn mul32(a: u64, b: u64) -> (u64, u64) {
+    let r = b32(f32_of(a) * f32_of(b));
+    (r, if is_subnormal32(a) || is_subnormal32(b) || is_subnormal32(r) { SUBNORMAL } else { 0 })
+}
+
+#[total]
+#[inline(always)]
+pub fn div32(a: u64, b: u64) -> (u64, u64) {
+    let r = b32(f32_of(a) / f32_of(b));
+    (r, if is_subnormal32(a) || is_subnormal32(b) || is_subnormal32(r) { SUBNORMAL } else { 0 })
 }

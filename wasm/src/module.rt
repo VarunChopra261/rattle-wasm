@@ -7,6 +7,7 @@
 
 use crate::compile;
 use crate::host;
+use crate::ops::Ins;
 use crate::reader::{byte, bytes, name, s32_leb, s64_leb, u32_leb};
 
 pub const I32: u8 = 0x7f;
@@ -34,16 +35,16 @@ pub const MAX_MODULE: usize = 128 << 20;
 pub const MAX_DECODED: usize = 768 << 20;
 
 /// The most instructions a module's functions may have between them. Each takes `INS_BYTES` once
-/// decoded, so this bounds the code to 512 MiB of the host's memory.
+/// decoded, or a few times that in a function that only branches, which its memory allowance bounds.
 pub const MAX_INSTRUCTIONS: usize = 1 << 24;
 
 /// How many bytes of the host's memory one item of each kind takes, besides the lists that it holds.
 /// A global and a data segment count what an instance keeps for them too.
-pub const INS_BYTES: usize = 32;
+pub const INS_BYTES: usize = 16;
 const TYPE_BYTES: usize = 48;
 const IMPORT_BYTES: usize = 64;
 const FUNC_TYPE_BYTES: usize = 8;
-const FUNC_BYTES: usize = 64;
+const FUNC_BYTES: usize = 40;
 const GLOBAL_BYTES: usize = 32;
 const EXPORT_BYTES: usize = 40;
 const SEGMENT_BYTES: usize = 40;
@@ -99,23 +100,13 @@ pub struct FuncType {
     pub results: Vec<u8>,
 }
 
-/// One instruction, decoded. `op` is the opcode byte (0xF0 is memory.copy, 0xF1 memory.fill), and the
-/// other fields are its immediates, as `compile` describes.
-#[derive(Clone, Copy)]
-pub struct Ins {
-    pub op: u8,
-    pub a: u32,
-    pub b: u32,
-    pub x: usize,
-    pub v: u64,
-}
-
+/// A function that the module defines, ready to run.
 #[derive(Drop)]
 pub struct Func {
-    pub ty: usize,
-    pub locals: usize,
     pub code: Vec<Ins>,
-    pub targets: Vec<u32>,
+    /// How many parameters it takes, and how many other locals it has.
+    pub params: usize,
+    pub locals: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -585,6 +576,7 @@ fn element_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u
 fn code_section(s: &[u8], m: &mut Module, data_count: Option<u32>, memory: &mut usize) -> Result<(), u8> {
     let mut pos = 0;
     let mut left = MAX_INSTRUCTIONS;
+    let mut builder = compile::Builder::new();
     let n = count(s, &mut pos)?;
     if n != m.func_types.len() {
         return Err(MALFORMED);
@@ -594,8 +586,7 @@ fn code_section(s: &[u8], m: &mut Module, data_count: Option<u32>, memory: &mut 
     for k in 0..n {
         let Some(size) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
         let Some(body) = bytes(s, &mut pos, size as usize) else { return Err(MALFORMED) };
-        let f = compile::function(body, m, k, left, data_count, memory)?;
-        let n = f.code.len();
+        let (f, n) = compile::function(body, m, k, left, data_count, &mut builder, memory)?;
         if n > left {
             return Err(TOO_LARGE);
         }

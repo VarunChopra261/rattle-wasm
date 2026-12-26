@@ -1,23 +1,903 @@
 // Copyright 2026 Varun Chopra
 // SPDX-License-Identifier: Apache-2.0
 
-//! Decodes a function body into instructions, with each block's end resolved in advance.
+//! Turns a function body into the instructions of `ops`, in one pass.
 //!
-//! The fields of an `Ins`:
-//! - block, loop, if: `a` and `b` are how many values the block takes and gives; `x` is the index of
-//!   its `end` (for a loop, its own index); for an `if`, `v` is where the false arm starts.
-//! - else: `x` is the index of the `end`. end: `a` is 1 for the function's own end.
-//! - br, br_if: `a` is the depth. br_table: `targets[x..x + a + 1]` are the depths, the last the default.
-//! - call: `a` is the function. call_indirect: `a` is the type.
-//! - local.*, global.*: `a` is the index. Loads and stores: `a` is the offset. Constants: `v`.
+//! WebAssembly's code pushes and pops a stack. The height of that stack is known at every point of a valid
+//! function, so each value on it gets a slot, and the instructions name slots instead. Three things then
+//! save most of the steps:
+//!
+//! - Reading a local or a constant makes no instruction. The stack here notes what it is (`Value`), and
+//!   the instruction that uses it reads the local, or holds the constant itself.
+//! - A result that goes straight into a local is written there at once.
+//! - A comparison that a jump uses becomes part of the jump.
+//!
+//! Where two paths meet, every value that is on the stack is in its own slot (`settle`). A block's end isn't
+//! known when a jump to it is made, so the jumps to it form a list, each holding the index of the one before,
+//! until the end is found (`land`).
+//!
+//! Fuel is WebAssembly's own count. `Builder::cost` is what the instructions read so far cost and no
+//! instruction of ours has charged yet; the next one made takes it over.
+//!
+//! This isn't a validator: it doesn't check whether a value is an i32 or a float. It checks what the slots
+//! rest on, so a function that takes values that aren't there, or leaves the wrong number of them, is
+//! refused. The interpreter doesn't trust any of it.
 
-use crate::module::{FuncType, Func, Ins, Module, I32, I64, F32, F64, INS_BYTES, INVALID, MALFORMED, MAX_LOCALS, TOO_LARGE, UNSUPPORTED, block, exact, take};
 use crate::float::is_float;
+use crate::module::{FuncType, Func, Module, I32, I64, F32, F64, INS_BYTES, INVALID, MALFORMED, MAX_LOCALS, TOO_LARGE, UNSUPPORTED, block, exact, take};
+use crate::ops::*;
 use crate::reader::{byte, bytes, s32_leb, s64_leb, u32_leb};
 
+/// The most slots that a function may use, for its parameters, locals and stack together.
+pub const MAX_SLOTS: usize = 65_535;
+
+/// The most values that a function may return, or a block take or give.
+const MAX_VALUES: usize = 1000;
+
+/// The longest code, in instructions, that is copied once it is whole.
+const SHORT: usize = 1 << 20;
+
+/// How many values may wait on the stack here without being in their slots.
+const WAITING: usize = 64;
+
+/// No instruction, in a list of jumps.
+const NONE: u32 = u32::MAX;
+
+/// Where a value on the stack is: in its own slot, in local `v`, or nowhere, being the constant `v`.
+#[derive(Clone, Copy)]
+struct Value {
+    kind: u8,
+    v: u64,
+}
+
+const SLOT: u8 = 0;
+const LOCAL: u8 = 1;
+const CONSTANT: u8 = 2;
+
+/// An open block.
+#[derive(Clone, Copy)]
+struct Block {
+    /// The last of the jumps to its end.
+    jumps: u32,
+    /// Where a loop starts; for an `if` before its `else`, the jump that skips its first arm.
+    start: u32,
+    /// The stack's height under its parameters, and how many values it takes and gives.
+    height: u16,
+    takes: u16,
+    gives: u16,
+    kind: u8,
+    /// Whether anything can reach it.
+    live: bool,
+}
+
+const BLOCK: u8 = 0;
+const LOOP: u8 = 1;
+const IF_ARM: u8 = 2;
+const ELSE_ARM: u8 = 3;
+
+/// How many bytes an open block takes.
+const BLOCK_BYTES: usize = 16;
+
+/// What the last instruction made allows: nothing, that fuel is added to it (`STEP`), or also that its
+/// result goes to another slot (`RESULT`).
+const FIXED: u8 = 0;
+const STEP: u8 = 1;
+const RESULT: u8 = 2;
+
+/// The function that is being made. Its lists are kept from one function to the next.
+#[derive(Drop)]
+pub struct Builder {
+    code: Vec<Ins>,
+    open: Vec<Block>,
+    /// The topmost values of the stack. Those below them are all in their slots.
+    top: Vec<Value>,
+    /// The stack's height, `top` included.
+    height: usize,
+    /// How many slots the parameters and locals take.
+    locals: usize,
+    results: usize,
+    cost: u64,
+    last: u8,
+    /// Whether anything can reach the next instruction.
+    live: bool,
+    ended: bool,
+    /// How many items `code` and `open` have room for, and how many bytes they may take.
+    code_room: usize,
+    open_room: usize,
+    memory: usize,
+}
+
+/// What a function's instructions may refer to.
+#[derive(Clone, Copy)]
+struct Context {
+    funcs: usize,
+    has_table: bool,
+    has_memory: bool,
+    /// The data count section's count, if the module has one.
+    data_count: Option<u32>,
+}
+
+/// The number of a slot. Every slot is below `MAX_SLOTS`, so nothing is cut off.
 #[total]
-fn ins(op: u8) -> Ins {
-    Ins { op, a: 0, b: 0, x: 0, v: 0 }
+fn slot(n: usize) -> u16 {
+    (n & 0xffff) as u16
+}
+
+/// An index of code. There are fewer than 2^28 instructions, so nothing is cut off.
+#[total]
+fn index(n: usize) -> u32 {
+    (n & 0xffff_ffff) as u32
+}
+
+#[total]
+fn low(v: u64) -> u32 {
+    (v & 0xffff_ffff) as u32
+}
+
+/// The most memory that lists with so much room take while one of them grows: it doubles, and its old copy
+/// is held while its items move.
+#[total]
+fn growing(code: usize, open: usize) -> usize {
+    let bytes = code.saturating_mul(INS_BYTES).saturating_add(open.saturating_mul(BLOCK_BYTES));
+    bytes.saturating_add(bytes / 2)
+}
+
+/// The opposite of a comparison, by its place in the ten.
+#[total]
+fn opposite(k: u8) -> u8 {
+    match k {
+        0 => 1,
+        1 => 0,
+        2 => 8,
+        3 => 9,
+        4 => 6,
+        5 => 7,
+        6 => 4,
+        7 => 5,
+        8 => 2,
+        _ => 3,
+    }
+}
+
+/// The same comparison with its sides changed over.
+#[total]
+fn mirrored(k: u8) -> u8 {
+    match k {
+        2 => 4,
+        3 => 5,
+        4 => 2,
+        5 => 3,
+        6 => 8,
+        7 => 9,
+        8 => 6,
+        9 => 7,
+        _ => k,
+    }
+}
+
+impl Builder {
+    #[total]
+    pub fn new() -> Builder {
+        Builder {
+            code: Vec::new(), open: Vec::new(), top: Vec::new(), height: 0, locals: 0, results: 0, cost: 0,
+            last: FIXED, live: true, ended: false, code_room: 0, open_room: 0, memory: 0,
+        }
+    }
+
+    /// Adds an instruction as it is.
+    #[total]
+    fn put(&mut self, ins: Ins) -> Result<(), u8> {
+        if self.code.len() >= self.code_room {
+            self.code_room = if self.code_room == 0 { 64 } else { self.code_room.saturating_mul(2) };
+            if growing(self.code_room, self.open_room) > self.memory {
+                return Err(TOO_LARGE);
+            }
+        }
+        self.code.push(ins);
+        Ok(())
+    }
+
+    /// Adds an instruction that takes over the cost so far.
+    #[total]
+    fn make(&mut self, op: u8, a: u16, b: u16, c: u16, v: u64, last: u8) -> Result<(), u8> {
+        let mut cost = self.cost;
+        self.cost = 0;
+        if cost > 255 {
+            self.put(Ins { op: CHARGE, n: 0, a: 0, b: 0, c: 0, v: cost - 255 })?;
+            cost = 255;
+        }
+        self.put(Ins { op, n: (cost & 255) as u8, a, b, c, v })?;
+        self.last = last;
+        Ok(())
+    }
+
+    /// Adds an instruction whose result goes to slot `a`.
+    #[total]
+    fn result(&mut self, op: u8, a: u16, b: u16, c: u16, v: u64) -> Result<(), u8> {
+        self.make(op, a, b, c, v, RESULT)
+    }
+
+    /// Charges the cost so far, on the only path to here.
+    #[total]
+    fn pay(&mut self) -> Result<(), u8> {
+        if self.cost == 0 {
+            return Ok(());
+        }
+        let k = self.code.len();
+        if self.last != FIXED && k > 0 {
+            let n = self.code[k - 1].n as u64;
+            if self.cost <= 255 && n <= 255 - self.cost {
+                self.code[k - 1].n = ((n + self.cost) & 255) as u8;
+                self.cost = 0;
+                return Ok(());
+            }
+        }
+        let v = self.cost;
+        self.cost = 0;
+        self.put(Ins { op: CHARGE, n: 0, a: 0, b: 0, c: 0, v })?;
+        self.last = FIXED;
+        Ok(())
+    }
+
+    /// The slot of the stack's place `at`.
+    #[total]
+    fn place(&self, at: usize) -> u16 {
+        slot(self.locals.saturating_add(at))
+    }
+
+    /// Puts the waiting values from the stack's place `from` on in their slots.
+    #[total]
+    fn settle(&mut self, from: usize) -> Result<(), u8> {
+        let n = self.top.len();
+        let under = self.height.saturating_sub(n);
+        let mut i = from.saturating_sub(under);
+        while i < n && i < self.top.len() {
+            let it = self.top[i];
+            if it.kind != SLOT {
+                let to = self.place(under.saturating_add(i));
+                self.fetch(it, to)?;
+                if i < self.top.len() {
+                    self.top[i] = Value { kind: SLOT, v: 0 };
+                }
+            }
+            i += 1;
+        }
+        if from <= under {
+            self.top.clear();
+        }
+        Ok(())
+    }
+
+    /// Copies a waiting value to a slot. It costs nothing by itself: what it stands for is still to be charged.
+    #[total]
+    fn fetch(&mut self, it: Value, to: u16) -> Result<(), u8> {
+        if it.kind == LOCAL {
+            self.put(Ins { op: COPY, n: 0, a: to, b: (it.v & 0xffff) as u16, c: 0, v: 0 })?;
+        } else {
+            self.put(Ins { op: CONST, n: 0, a: to, b: 0, c: 0, v: it.v })?;
+        }
+        self.last = RESULT;
+        Ok(())
+    }
+
+    #[total]
+    fn push(&mut self, it: Value) -> Result<(), u8> {
+        if self.locals.saturating_add(self.height) >= MAX_SLOTS {
+            return Err(TOO_LARGE);
+        }
+        if self.top.len() >= WAITING {
+            self.settle(0)?;
+        }
+        self.top.push(it);
+        self.height = self.height.saturating_add(1);
+        Ok(())
+    }
+
+    /// Pushes a value that is in its slot.
+    #[total]
+    fn push_slot(&mut self) -> Result<(), u8> {
+        self.push(Value { kind: SLOT, v: 0 })
+    }
+
+    /// Pushes `n` values that are in their slots.
+    #[total]
+    fn push_slots(&mut self, n: usize) -> Result<(), u8> {
+        if n == 1 {
+            return self.push_slot();
+        }
+        if n > 0 {
+            self.settle(0)?;
+            self.height = self.height.saturating_add(n);
+            if self.locals.saturating_add(self.height) > MAX_SLOTS {
+                return Err(TOO_LARGE);
+            }
+        }
+        Ok(())
+    }
+
+    /// The stack's height under the values of the innermost block.
+    #[total]
+    fn floor(&self) -> usize {
+        match self.open.last() {
+            Some(t) => t.height as usize,
+            None => 0,
+        }
+    }
+
+    /// Takes a value off the stack. Its place is `height` afterwards.
+    #[total]
+    fn pop(&mut self) -> Result<Value, u8> {
+        if self.height <= self.floor() {
+            return Err(INVALID);
+        }
+        self.height -= 1;
+        match self.top.pop() {
+            Some(it) => Ok(it),
+            None => Ok(Value { kind: SLOT, v: 0 }),
+        }
+    }
+
+    /// Leaves the stack `height` high, with every value in its slot.
+    #[total]
+    fn reset(&mut self, height: usize) {
+        self.top.clear();
+        self.height = height;
+    }
+
+    /// The slot where an instruction finds a value taken off the stack's place `at`.
+    #[total]
+    fn operand(&mut self, it: Value, at: usize) -> Result<u16, u8> {
+        if it.kind == LOCAL {
+            return Ok((it.v & 0xffff) as u16);
+        }
+        let own = self.place(at);
+        if it.kind == CONSTANT {
+            self.fetch(it, own)?;
+        }
+        Ok(own)
+    }
+
+    /// Takes `n` values off the stack, in their slots, and gives the first one's slot.
+    #[total]
+    fn arguments(&mut self, n: usize) -> Result<u16, u8> {
+        if n > self.height || self.height - n < self.floor() {
+            return Err(INVALID);
+        }
+        let from = self.height - n;
+        self.settle(from)?;
+        let keep = self.top.len().saturating_sub(n);
+        self.top.truncate(keep);
+        self.height = from;
+        Ok(self.place(from))
+    }
+
+    /// Whether the last instruction only made the value that was at the stack's place `at`.
+    #[total]
+    fn just_made(&self, it: Value, at: usize) -> bool {
+        let k = self.code.len();
+        self.last == RESULT && it.kind == SLOT && k > 0 && self.code[k - 1].a == self.place(at)
+    }
+
+    /// Points the jumps of a list, from its last one on, at the next instruction.
+    #[total]
+    fn land(&mut self, jumps: u32) {
+        let here = index(self.code.len()) as u64;
+        let mut at = jumps as usize;
+        while at < self.code.len() {
+            let v = self.code[at].v;
+            self.code[at].v = (v >> 32 << 32) | here;
+            let before = low(v) as usize;
+            if before >= at {
+                break;
+            }
+            at = before;
+        }
+        self.last = FIXED;
+    }
+
+    /// Nothing can reach the next instruction.
+    #[total]
+    fn dead(&mut self) {
+        self.live = false;
+        self.cost = 0;
+        self.last = FIXED;
+        let floor = self.floor();
+        self.reset(floor);
+    }
+
+    /// Adds a jump, conditional or not, to the list of block `at`.
+    #[total]
+    fn link(&mut self, at: usize) {
+        let k = self.code.len();
+        if at < self.open.len() && k > 0 {
+            let v = self.code[k - 1].v;
+            self.code[k - 1].v = (v >> 32 << 32) | self.open[at].jumps as u64;
+            self.open[at].jumps = index(k - 1);
+        }
+    }
+
+    /// How many values a branch to the block `depth` levels out carries.
+    #[total]
+    fn carried(&self, depth: usize) -> usize {
+        let n = self.open.len();
+        if depth >= n {
+            return self.results;
+        }
+        let t = self.open[n - 1 - depth];
+        if t.kind == LOOP { t.takes as usize } else { t.gives as usize }
+    }
+
+    /// Where on the stack a branch to the block `depth` levels out leaves its values.
+    #[total]
+    fn target_height(&self, depth: usize) -> usize {
+        let n = self.open.len();
+        if depth >= n { 0 } else { self.open[n - 1 - depth].height as usize }
+    }
+
+    /// Before a branch with `n` values: checks that they are there, and puts them in their slots unless
+    /// there is only one, which the jump itself can fetch from elsewhere.
+    #[total]
+    fn ready(&mut self, depth: usize, n: usize) -> Result<(), u8> {
+        if n > self.height || self.height - n < self.floor() {
+            return Err(INVALID);
+        }
+        let from = self.height - n;
+        if n > 1 || (n == 1 && depth < self.open.len() && from == self.target_height(depth)) {
+            self.settle(from)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the top `n` values. The stack stays as it is.
+    #[total]
+    fn give_back(&mut self, n: usize) -> Result<(), u8> {
+        if n == 0 {
+            return self.make(RETURN, 0, 0, 0, 0, FIXED);
+        }
+        let from = self.height.saturating_sub(n);
+        if n == 1 {
+            let it = match self.top.last() {
+                Some(it) => *it,
+                None => Value { kind: SLOT, v: 0 },
+            };
+            let b = self.operand(it, from)?;
+            return self.make(RETURN_1, 0, b, 0, 0, FIXED);
+        }
+        let b = self.place(from);
+        self.make(RETURN_N, 0, b, slot(n), 0, FIXED)
+    }
+
+    /// Goes to the block `depth` levels out with its values, which are `ready`. The stack stays as it is.
+    #[total]
+    fn go(&mut self, depth: usize) -> Result<(), u8> {
+        let n = self.carried(depth);
+        let open = self.open.len();
+        if depth >= open {
+            // To the function's own end, which counts as an instruction, and returns.
+            self.cost = self.cost.saturating_add(n as u64 / 8 * 2 + 1);
+            return self.give_back(n);
+        }
+        let at = open - 1 - depth;
+        let t = self.open[at];
+        let back = t.kind == LOOP;
+        self.cost = self.cost.saturating_add(n as u64 / 8 + if back && n > 0 { 1 } else { 0 });
+        let from = self.height.saturating_sub(n);
+        let to = t.height as usize;
+        let v = if back { t.start as u64 } else { NONE as u64 };
+        let a = self.place(to);
+        if n == 0 || from == to {
+            self.make(JUMP, 0, 0, 0, v, FIXED)?;
+        } else if n == 1 {
+            let it = match self.top.last() {
+                Some(it) => *it,
+                None => Value { kind: SLOT, v: 0 },
+            };
+            let b = self.operand(it, from)?;
+            self.make(JUMP_1, a, b, 0, v, FIXED)?;
+        } else {
+            let b = self.place(from);
+            self.make(JUMP_N, a, b, slot(n), v, FIXED)?;
+        }
+        if !back {
+            self.link(at);
+        }
+        Ok(())
+    }
+
+    /// A jump that is taken if the value `it`, just popped, is true, or if it is false.
+    #[total]
+    fn when(&mut self, it: Value, is: bool, v: u32) -> Result<(), u8> {
+        let to = v as u64;
+        let k = self.code.len();
+        if self.just_made(it, self.height) && k > 0 {
+            let was = self.code[k - 1];
+            let (group, first) = if was.op >= COMPARE_32 && was.op < COMPARE_64 { (IF_32, COMPARE_32) }
+                else if was.op >= COMPARE_64 && was.op < COMPARE_32K { (IF_64, COMPARE_64) }
+                else if was.op >= COMPARE_32K && was.op < COMPARE_64K { (IF_32K, COMPARE_32K) }
+                else if was.op >= COMPARE_64K && was.op < MATH_32 { (IF_64K, COMPARE_64K) }
+                else { (0, 0) };
+            // A constant has 32 bits in a jump. One of 64 bits has to be the same when those are extended.
+            let short = (low(was.v).cast_signed() as i64).cast_unsigned() == was.v;
+            if group != 0 && (group != IF_64K || short) {
+                let kind = was.op.saturating_sub(first);
+                let kind = if is { kind } else { opposite(kind) };
+                let constant = if group == IF_32K || group == IF_64K { was.v << 32 } else { 0 };
+                self.code.pop();
+                self.cost = self.cost.saturating_add(was.n as u64);
+                return self.make(group.saturating_add(kind), was.b, was.c, 0, constant | to, FIXED);
+            }
+            if was.op == EQZ_32 {
+                self.code.pop();
+                self.cost = self.cost.saturating_add(was.n as u64);
+                return self.make(if is { UNLESS } else { IF }, was.b, 0, 0, to, FIXED);
+            }
+            if was.op == EQZ_64 {
+                self.code.pop();
+                self.cost = self.cost.saturating_add(was.n as u64);
+                return self.make(if is { IF_64K } else { IF_64K + 1 }, was.b, 0, 0, to, FIXED);
+            }
+        }
+        let a = self.operand(it, self.height)?;
+        self.make(if is { IF } else { UNLESS }, a, 0, 0, to, FIXED)
+    }
+
+    /// Opens a block that takes and gives so many values. An `if` has popped its condition.
+    #[total]
+    fn begin(&mut self, kind: u8, takes: u32, gives: u32, condition: Value) -> Result<(), u8> {
+        if self.open.len() >= self.open_room {
+            self.open_room = if self.open_room == 0 { 16 } else { self.open_room.saturating_mul(2) };
+            if growing(self.code_room, self.open_room) > self.memory {
+                return Err(TOO_LARGE);
+            }
+        }
+        let live = self.live;
+        let mut height = self.height;
+        let mut start = NONE;
+        if live {
+            let takes = takes as usize;
+            if takes > self.height || self.height - takes < self.floor() {
+                return Err(INVALID);
+            }
+            height = self.height - takes;
+            if kind == LOOP {
+                // Going on at a loop's start counts as an instruction. A jump back with values pays for it.
+                self.settle(0)?;
+                if takes > 0 {
+                    self.cost = self.cost.saturating_add(1);
+                }
+                self.pay()?;
+                start = index(self.code.len());
+                self.last = FIXED;
+                self.cost = if takes > 0 { 0 } else { 1 };
+            } else {
+                self.cost = self.cost.saturating_add(1);
+                self.settle(0)?;
+                if kind == IF_ARM {
+                    start = index(self.code.len());
+                    self.when(condition, false, NONE)?;
+                    // The comparison that the jump took over is gone.
+                    start = index(self.code.len().saturating_sub(1));
+                }
+            }
+        }
+        self.open.push(Block {
+            jumps: NONE, start, height: slot(height), takes: (takes & 0xffff) as u16, gives: (gives & 0xffff) as u16, kind, live,
+        });
+        Ok(())
+    }
+
+    /// `else`.
+    #[total]
+    fn turn(&mut self) -> Result<(), u8> {
+        let k = self.open.len();
+        if k == 0 {
+            return Err(MALFORMED);
+        }
+        let t = self.open[k - 1];
+        if t.kind != IF_ARM {
+            return Err(MALFORMED);
+        }
+        self.open[k - 1].kind = ELSE_ARM;
+        self.open[k - 1].start = NONE;
+        if t.live {
+            let height = t.height as usize;
+            if self.live {
+                if self.height != height + t.gives as usize {
+                    return Err(INVALID);
+                }
+                self.settle(height)?;
+                // The `else`, and the `end` that it goes to.
+                self.cost = self.cost.saturating_add(2);
+                self.make(JUMP, 0, 0, 0, NONE as u64, FIXED)?;
+                self.link(k - 1);
+            }
+            self.land(t.start);
+            self.reset(height + t.takes as usize);
+            self.live = true;
+            self.cost = 0;
+        }
+        Ok(())
+    }
+
+    /// `end`.
+    #[total]
+    fn finish(&mut self) -> Result<(), u8> {
+        let Some(t) = self.open.pop() else {
+            self.ended = true;
+            if self.live {
+                let n = self.results;
+                if self.height != n {
+                    return Err(INVALID);
+                }
+                self.settle(if n > 1 { 0 } else { self.height })?;
+                self.cost = self.cost.saturating_add(1 + n as u64 / 8);
+                self.give_back(n)?;
+            }
+            return Ok(());
+        };
+        if !t.live {
+            return Ok(());
+        }
+        let height = t.height as usize;
+        let after = height + t.gives as usize;
+        if self.live && self.height != after {
+            return Err(INVALID);
+        }
+        if t.kind == LOOP {
+            if self.live {
+                self.cost = self.cost.saturating_add(1);
+            }
+            return Ok(());
+        }
+        if t.kind == IF_ARM {
+            // No `else`: the jump that skips the arm comes to this `end`, and then goes on with the rest.
+            if t.takes != t.gives {
+                return Err(INVALID);
+            }
+            if self.live {
+                self.settle(0)?;
+                self.pay()?;
+            }
+            self.land(t.start);
+            self.cost = 1;
+            if t.jumps != NONE {
+                self.pay()?;
+                self.land(t.jumps);
+            }
+            self.reset(after);
+            self.live = true;
+            return Ok(());
+        }
+        if self.live {
+            self.cost = self.cost.saturating_add(1);
+        }
+        if t.jumps != NONE {
+            if self.live {
+                self.settle(0)?;
+                self.pay()?;
+            }
+            self.land(t.jumps);
+            self.reset(after);
+            self.live = true;
+        } else if !self.live {
+            self.reset(height);
+        }
+        Ok(())
+    }
+
+    /// `br_if`.
+    #[total]
+    fn branch_if(&mut self, depth: usize) -> Result<(), u8> {
+        let it = self.pop()?;
+        let n = self.carried(depth);
+        let open = self.open.len();
+        self.ready(depth, n)?;
+        let simple = depth < open && (n == 0 || (self.height.saturating_sub(n) == self.target_height(depth) && n < 8));
+        if simple {
+            let at = open - 1 - depth;
+            if at < self.open.len() {
+                let t = self.open[at];
+                if t.kind != LOOP {
+                    self.when(it, true, NONE)?;
+                    self.link(at);
+                    return Ok(());
+                }
+                if n == 0 {
+                    return self.when(it, true, t.start);
+                }
+            }
+        }
+        self.when(it, false, NONE)?;
+        let over = index(self.code.len().saturating_sub(1));
+        self.go(depth)?;
+        self.land(over);
+        self.cost = 0;
+        Ok(())
+    }
+
+    /// The waiting values that are local `x` get slots, as it is about to change. Gives whether there were any.
+    #[total]
+    fn keep(&mut self, x: u32) -> Result<bool, u8> {
+        let under = self.height.saturating_sub(self.top.len());
+        let n = self.top.len();
+        let mut any = false;
+        let mut i = 0;
+        while i < n && i < self.top.len() {
+            let it = self.top[i];
+            if it.kind == LOCAL && it.v == x as u64 {
+                let to = self.place(under.saturating_add(i));
+                self.fetch(it, to)?;
+                if i < self.top.len() {
+                    self.top[i] = Value { kind: SLOT, v: 0 };
+                }
+                any = true;
+            }
+            i += 1;
+        }
+        Ok(any)
+    }
+
+    /// `local.set`, or `local.tee`.
+    #[total]
+    fn set(&mut self, x: u32, tee: bool) -> Result<(), u8> {
+        let it = self.pop()?;
+        if it.kind != LOCAL || it.v != x as u64 {
+            let made = self.just_made(it, self.height);
+            let kept = self.keep(x)?;
+            let to = (x & 0xffff) as u16;
+            let k = self.code.len();
+            if made && !kept && k > 0 {
+                self.code[k - 1].a = to;
+            } else if it.kind == SLOT {
+                let b = self.place(self.height);
+                self.result(COPY, to, b, 0, 0)?;
+            } else {
+                self.fetch(it, to)?;
+            }
+        }
+        if tee {
+            self.push(Value { kind: LOCAL, v: x as u64 })?;
+        }
+        Ok(())
+    }
+
+    /// An integer instruction on two values.
+    #[total]
+    fn binary(&mut self, op: u8) -> Result<(), u8> {
+        let y = self.pop()?;
+        let x = self.pop()?;
+        let at = self.height;
+        // Which list of `ops` it is in, with two slots and with a constant, and where.
+        let (plain, constant, k, compares) = if op <= 0x4f { (COMPARE_32, COMPARE_32K, op.saturating_sub(0x46), true) }
+            else if op <= 0x5a { (COMPARE_64, COMPARE_64K, op.saturating_sub(0x51), true) }
+            else if op <= 0x78 { (MATH_32, MATH_32K, op.saturating_sub(0x6a), false) }
+            else { (MATH_64, MATH_64K, op.saturating_sub(0x7c), false) };
+        let to = self.place(at);
+        if y.kind == CONSTANT && x.kind != CONSTANT {
+            let b = self.operand(x, at)?;
+            self.result(constant.saturating_add(k), to, b, 0, y.v)?;
+        } else if x.kind == CONSTANT && y.kind != CONSTANT && (compares || k == 0 || k == 2 || (k >= 7 && k <= 9)) {
+            let b = self.operand(y, at.saturating_add(1))?;
+            self.result(constant.saturating_add(if compares { mirrored(k) } else { k }), to, b, 0, x.v)?;
+        } else {
+            let b = self.operand(x, at)?;
+            let c = self.operand(y, at.saturating_add(1))?;
+            self.result(plain.saturating_add(k), to, b, c, 0)?;
+        }
+        self.push_slot()
+    }
+
+    /// An instruction on one value, with WebAssembly's opcode `v` for those that need it.
+    #[total]
+    fn unary(&mut self, op: u8, v: u64) -> Result<(), u8> {
+        let it = self.pop()?;
+        let b = self.operand(it, self.height)?;
+        let a = self.place(self.height);
+        self.result(op, a, b, 0, v)?;
+        self.push_slot()
+    }
+
+    /// `i32.eqz`, which turns a comparison just made into its opposite.
+    #[total]
+    fn eqz(&mut self) -> Result<(), u8> {
+        let it = self.pop()?;
+        let k = self.code.len();
+        if self.just_made(it, self.height) && k > 0 {
+            let op = self.code[k - 1].op;
+            if op >= COMPARE_32 && op < MATH_32 {
+                let kind = op.saturating_sub(COMPARE_32) % 10;
+                self.code[k - 1].op = op.saturating_sub(kind).saturating_add(opposite(kind));
+                return self.push_slot();
+            }
+        }
+        let b = self.operand(it, self.height)?;
+        let a = self.place(self.height);
+        self.result(EQZ_32, a, b, 0, 0)?;
+        self.push_slot()
+    }
+
+    /// A load, with its place in WebAssembly's list from 0x28 on.
+    #[total]
+    fn load(&mut self, op: u8, offset: u32) -> Result<(), u8> {
+        let load = match op {
+            0x28 => LOAD_32,
+            0x2a => LOAD_32,
+            0x35 => LOAD_32,
+            0x29 => LOAD_64,
+            0x2b => LOAD_64,
+            0x2c => LOAD_8_S32,
+            0x2d => LOAD_8,
+            0x31 => LOAD_8,
+            0x2e => LOAD_16_S32,
+            0x2f => LOAD_16,
+            0x33 => LOAD_16,
+            0x30 => LOAD_8_S64,
+            0x32 => LOAD_16_S64,
+            _ => LOAD_32_S64,
+        };
+        self.unary(load, offset as u64)
+    }
+
+    #[total]
+    fn store(&mut self, op: u8, offset: u32) -> Result<(), u8> {
+        let y = self.pop()?;
+        let x = self.pop()?;
+        let at = self.height;
+        let (store, constant) = match op {
+            0x36 => (STORE_32, STORE_32K),
+            0x38 => (STORE_32, STORE_32K),
+            0x3e => (STORE_32, STORE_32K),
+            0x37 => (STORE_64, STORE_64K),
+            0x39 => (STORE_64, STORE_64K),
+            0x3a => (STORE_8, STORE_8K),
+            0x3c => (STORE_8, STORE_8K),
+            _ => (STORE_16, STORE_16K),
+        };
+        let b = self.operand(x, at)?;
+        if y.kind == CONSTANT && (store != STORE_64 || y.v >> 32 == 0) {
+            return self.make(constant, 0, b, 0, (y.v << 32) | offset as u64, STEP);
+        }
+        let a = self.operand(y, at.saturating_add(1))?;
+        self.make(store, a, b, 0, offset as u64, STEP)
+    }
+
+    #[total]
+    fn select(&mut self) -> Result<(), u8> {
+        let z = self.pop()?;
+        let y = self.pop()?;
+        let x = self.pop()?;
+        let at = self.height;
+        let b = self.operand(x, at)?;
+        let c = self.operand(y, at.saturating_add(1))?;
+        let v = self.operand(z, at.saturating_add(2))?;
+        let a = self.place(at);
+        self.result(SELECT, a, b, c, v as u64)?;
+        self.push_slot()
+    }
+
+    /// An instruction on the whole memory or a data segment, with `n` operands.
+    #[total]
+    fn bulk(&mut self, op: u8, segment: u32, n: usize) -> Result<(), u8> {
+        let a = self.arguments(n)?;
+        self.make(MEMORY, a, 0, 0, (segment as u64) << 8 | op as u64, STEP)
+    }
+
+    /// A call of a function of this type, whose arguments are on top of the stack.
+    #[total]
+    fn call(&mut self, op: u8, v: u64, takes: usize, gives: usize) -> Result<(), u8> {
+        if gives > MAX_VALUES {
+            return Err(TOO_LARGE);
+        }
+        let b = if op == CALL_TABLE {
+            let it = self.pop()?;
+            self.operand(it, self.height)?
+        } else {
+            0
+        };
+        let a = self.arguments(takes)?;
+        self.make(op, a, b, 0, v, if op == CALL_HOST { STEP } else { FIXED })?;
+        self.push_slots(gives)
+    }
 }
 
 /// A block type: how many values a block takes and how many it gives.
@@ -52,7 +932,7 @@ fn block_type(s: &[u8], pos: &mut usize, types: &[FuncType]) -> Result<(u32, u32
     let ft = &types[k];
     let np = ft.params.len();
     let nr = ft.results.len();
-    // A block's values are moved one by one; more than this is refused (see docs/PROOFS.md).
+    // A block's values may be moved one by one; more than this is refused (see docs/PROOFS.md).
     if np > 1000 || nr > 1000 {
         return Err(TOO_LARGE);
     }
@@ -81,47 +961,113 @@ fn natural(op: u8) -> u32 {
     else { 0 }
 }
 
-/// Whether `op` is an integer instruction without immediates, which `exec::numeric` runs.
+/// Whether `op` is an integer instruction on two values.
 #[total]
-pub fn is_numeric(op: u8) -> bool {
-    (op >= 0x45 && op <= 0x5a) || (op >= 0x67 && op <= 0x8a) || op == 0xa7 || op == 0xac || op == 0xad
-        || (op >= 0xc0 && op <= 0xc4)
+fn is_binary(op: u8) -> bool {
+    (op >= 0x46 && op <= 0x4f) || (op >= 0x51 && op <= 0x5a) || (op >= 0x6a && op <= 0x78) || (op >= 0x7c && op <= 0x8a)
 }
 
-/// The longest list, in items, that is copied once it is whole.
-const SHORT: usize = 1 << 20;
-
-/// What a function's instructions may refer to.
-#[derive(Clone, Copy)]
-struct Context {
-    all_locals: usize,
-    funcs: usize,
-    nglobals: usize,
-    has_table: bool,
-    has_memory: bool,
-    /// The data count section's count, if the module has one.
-    data_count: Option<u32>,
-    /// How many bytes of the host's memory the function may take.
-    memory: usize,
-}
-
-/// The instructions so far, and the blocks that are open, by the index of their first instruction.
-#[derive(Drop)]
-struct Builder {
-    code: Vec<Ins>,
-    targets: Vec<u32>,
-    open: Vec<usize>,
-    ended: bool,
-    /// How many instructions `code` has room for.
-    room: usize,
-}
-
-/// The most memory that a function takes while it is decoded, with room for so many instructions and
-/// this many targets. A list doubles as it grows, and its old copy is held while its items move. The
-/// list of open blocks (8 bytes each) is never longer than the code.
+/// Whether `op` is an integer instruction on one value.
 #[total]
-fn growing(room: usize, targets: usize) -> usize {
-    room.saturating_mul(INS_BYTES + 8).saturating_add(targets.saturating_mul(8))
+fn is_unary(op: u8) -> bool {
+    op == 0x45 || op == 0x50 || (op >= 0x67 && op <= 0x69) || (op >= 0x79 && op <= 0x7b)
+        || op == 0xa7 || op == 0xac || op == 0xad || (op >= 0xc0 && op <= 0xc4)
+}
+
+/// An instruction without immediates that works on numbers.
+#[total]
+fn number(op: u8, b: &mut Builder) -> Result<(), u8> {
+    if is_binary(op) {
+        return b.binary(op);
+    }
+    match op {
+        0x45 => b.eqz(),
+        0x50 => b.unary(EQZ_64, 0),
+        0xa7 => b.unary(WRAP, 0),
+        0xac => b.unary(EXTEND_32_64, 0),
+        0xc4 => b.unary(EXTEND_32_64, 0),
+        0xc0 => b.unary(EXTEND_8_32, 0),
+        0xc1 => b.unary(EXTEND_16_32, 0),
+        // An i32 is kept with zeros above it, and a float as its bits, so these change nothing.
+        0xad => { let it = b.pop()?; b.push(it) }
+        0xbc => { let it = b.pop()?; b.push(it) }
+        0xbd => { let it = b.pop()?; b.push(it) }
+        0xbe => { let it = b.pop()?; b.push(it) }
+        0xbf => { let it = b.pop()?; b.push(it) }
+        _ => {
+            if !is_float(op) {
+                return b.unary(UNARY, op as u64);
+            }
+            if (op >= 0x5b && op <= 0x66) || (op >= 0x92 && op <= 0x98) || (op >= 0xa0 && op <= 0xa6) {
+                let y = b.pop()?;
+                let x = b.pop()?;
+                let at = b.height;
+                let l = b.operand(x, at)?;
+                let r = b.operand(y, at.saturating_add(1))?;
+                let a = b.place(at);
+                if op >= 0x92 && op <= 0x95 {
+                    b.result(FLOAT_32 + (op - 0x92), a, l, r, 0)?;
+                } else if op >= 0xa0 && op <= 0xa3 {
+                    b.result(FLOAT_64 + (op - 0xa0), a, l, r, 0)?;
+                } else {
+                    b.result(FLOAT_2, a, l, r, op as u64)?;
+                }
+                return b.push_slot();
+            }
+            b.unary(FLOAT_1, op as u64)
+        }
+    }
+}
+
+/// `br_table`, whose `n` targets and default come next in `s`.
+#[total]
+fn table(s: &[u8], pos: &mut usize, n: u32, b: &mut Builder) -> Result<(), u8>
+    ensures stays { pos.old ≤ pos.new }
+{
+    let live = b.live;
+    let mut carried = 0;
+    if live {
+        let it = b.pop()?;
+        let a = b.operand(it, b.height)?;
+        // All its targets carry as many values as the default, the last. Put them all in their slots.
+        b.settle(0)?;
+        // The jumps that follow each take the unit that this counts for.
+        b.cost = b.cost.saturating_sub(1);
+        b.make(TABLE, a, 0, 0, n as u64, FIXED)?;
+    }
+    for i in 0..n {
+        let Some(d) = u32_leb(s, pos) else { return Err(MALFORMED) };
+        let d = d as usize;
+        if d > b.open.len() {
+            return Err(INVALID);
+        }
+        if live {
+            if i == 0 {
+                carried = b.carried(d);
+                b.ready(d, carried)?;
+            } else if carried != b.carried(d) {
+                return Err(INVALID);
+            }
+            b.cost = 1;
+            b.go(d)?;
+        }
+    }
+    let Some(d) = u32_leb(s, pos) else { return Err(MALFORMED) };
+    let d = d as usize;
+    if d > b.open.len() {
+        return Err(INVALID);
+    }
+    if live {
+        let last = b.carried(d);
+        if n > 0 && last != carried {
+            return Err(INVALID);
+        }
+        b.ready(d, last)?;
+        b.cost = 1;
+        b.go(d)?;
+        b.dead();
+    }
+    Ok(())
 }
 
 /// One instruction, whose opcode `op` was just read.
@@ -129,108 +1075,138 @@ fn growing(room: usize, targets: usize) -> usize {
 fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &mut Builder) -> Result<(), u8>
     ensures stays { pos.old ≤ pos.new }
 {
-    if is_numeric(op) || op == 0x00 || op == 0x01 || op == 0x0f || op == 0x1a || op == 0x1b {
-        b.code.push(ins(op));
-    } else if op == 0x02 || op == 0x03 || op == 0x04 {
-        let (np, nr) = block_type(s, pos, &m.types)?;
-        let here = b.code.len();
-        let x = if op == 0x03 { here } else { 0 };
-        b.code.push(Ins { op, a: np, b: nr, x, v: 0 });
-        b.open.push(here);
-    } else if op == 0x05 {
-        let Some(&o) = b.open.last() else { return Err(MALFORMED) };
-        if o >= b.code.len() || b.code[o].op != 0x04 || b.code[o].v != 0 {
-            return Err(MALFORMED);
-        }
-        let here = b.code.len();
-        b.code[o].v = (here + 1) as u64;
-        b.code.push(ins(0x05));
-    } else if op == 0x0b {
-        let here = b.code.len();
-        match b.open.pop() {
-            None => {
-                b.code.push(Ins { op, a: 1, b: 0, x: 0, v: 0 });
-                b.ended = true;
-            }
-            Some(o) => {
-                b.code.push(ins(op));
-                if o >= b.code.len() {
-                    return Err(MALFORMED);
-                }
-                let opener = b.code[o];
-                if opener.op != 0x03 {
-                    b.code[o].x = here;
-                }
-                if opener.op == 0x04 {
-                    if opener.v == 0 {
-                        b.code[o].v = here as u64;
-                    } else {
-                        let e = opener.v as usize;
-                        if e == 0 || e > b.code.len() {
-                            return Err(MALFORMED);
-                        }
-                        b.code[e - 1].x = here;
-                    }
-                }
-            }
-        }
-    } else if op == 0x0c || op == 0x0d {
-        let Some(d) = u32_leb(s, pos) else { return Err(MALFORMED) };
-        if d as usize > b.open.len() {
+    let live = b.live;
+    let nothing = Value { kind: SLOT, v: 0 };
+    // Blocks count themselves, as it depends on the path.
+    if live && op != 0x02 && op != 0x03 && op != 0x04 && op != 0x05 && op != 0x0b {
+        b.cost = b.cost.saturating_add(1);
+    }
+    if op == 0x20 || op == 0x21 || op == 0x22 {
+        let Some(i) = u32_leb(s, pos) else { return Err(MALFORMED) };
+        if i as usize >= b.locals {
             return Err(INVALID);
         }
-        b.code.push(Ins { op, a: d, b: 0, x: 0, v: 0 });
+        if live {
+            if op == 0x20 {
+                b.push(Value { kind: LOCAL, v: i as u64 })?;
+            } else {
+                b.set(i, op == 0x22)?;
+            }
+        }
+    } else if op == 0x41 {
+        let Some(v) = s32_leb(s, pos) else { return Err(MALFORMED) };
+        if live {
+            b.push(Value { kind: CONSTANT, v: v as u64 })?;
+        }
+    } else if is_binary(op) || is_unary(op) || is_float(op) {
+        // The opcodes 0xE0 to 0xE7 are ours: `is_float` has them for the two-byte ones.
+        if op >= 0xE0 {
+            return Err(MALFORMED);
+        }
+        if live {
+            number(op, b)?;
+        }
+    } else if op >= 0x28 && op <= 0x3e {
+        let offset = memarg(s, pos, natural(op))?;
+        if !cx.has_memory {
+            return Err(INVALID);
+        }
+        if live {
+            if op <= 0x35 {
+                b.load(op, offset)?;
+            } else {
+                b.store(op, offset)?;
+            }
+        }
+    } else if op == 0x02 || op == 0x03 {
+        let (takes, gives) = block_type(s, pos, &m.types)?;
+        b.begin(if op == 0x02 { BLOCK } else { LOOP }, takes, gives, nothing)?;
+    } else if op == 0x04 {
+        let (takes, gives) = block_type(s, pos, &m.types)?;
+        let condition = if live { b.pop()? } else { nothing };
+        b.begin(IF_ARM, takes, gives, condition)?;
+    } else if op == 0x05 {
+        b.turn()?;
+    } else if op == 0x0b {
+        b.finish()?;
+    } else if op == 0x0c || op == 0x0d {
+        let Some(d) = u32_leb(s, pos) else { return Err(MALFORMED) };
+        let d = d as usize;
+        if d > b.open.len() {
+            return Err(INVALID);
+        }
+        if live {
+            if op == 0x0d {
+                b.branch_if(d)?;
+            } else {
+                let n = b.carried(d);
+                b.ready(d, n)?;
+                b.go(d)?;
+                b.dead();
+            }
+        }
     } else if op == 0x0e {
         let Some(n) = u32_leb(s, pos) else { return Err(MALFORMED) };
         if *pos > s.len() || n as usize > s.len() - *pos {
             return Err(MALFORMED);
         }
-        if growing(b.room, b.targets.len() + n as usize + 1) > cx.memory {
-            return Err(TOO_LARGE);
+        table(s, pos, n, b)?;
+    } else if op == 0x0f {
+        if live {
+            let n = b.results;
+            b.ready(b.open.len(), n)?;
+            b.cost = b.cost.saturating_add(n as u64 / 8);
+            b.give_back(n)?;
+            b.dead();
         }
-        let start = b.targets.len();
-        for _ in 0..n {
-            let Some(d) = u32_leb(s, pos) else { return Err(MALFORMED) };
-            if d as usize > b.open.len() {
-                return Err(INVALID);
-            }
-            b.targets.push(d);
-        }
-        let Some(d) = u32_leb(s, pos) else { return Err(MALFORMED) };
-        if d as usize > b.open.len() {
-            return Err(INVALID);
-        }
-        b.targets.push(d);
-        b.code.push(Ins { op, a: n, b: 0, x: start, v: 0 });
     } else if op == 0x10 {
         let Some(f) = u32_leb(s, pos) else { return Err(MALFORMED) };
-        if f as usize >= cx.funcs {
+        let f = f as usize;
+        if f >= cx.funcs {
             return Err(INVALID);
         }
-        b.code.push(Ins { op, a: f, b: 0, x: 0, v: 0 });
+        let Some(t) = m.type_of(f) else { return Err(INVALID) };
+        if t >= m.types.len() {
+            return Err(INVALID);
+        }
+        if live {
+            let takes = m.types[t].params.len();
+            let gives = m.types[t].results.len();
+            let imports = m.imports.len();
+            if f < imports {
+                b.call(CALL_HOST, f as u64, takes, gives)?;
+            } else {
+                b.call(CALL, (f - imports) as u64, takes, gives)?;
+            }
+        }
     } else if op == 0x11 {
         let Some(t) = u32_leb(s, pos) else { return Err(MALFORMED) };
         let Some(table) = u32_leb(s, pos) else { return Err(MALFORMED) };
-        if t as usize >= m.types.len() || table != 0 || !cx.has_table {
+        let k = t as usize;
+        if k >= m.types.len() || table != 0 || !cx.has_table {
             return Err(INVALID);
         }
-        b.code.push(Ins { op, a: t, b: 0, x: 0, v: 0 });
-    } else if op == 0x1c {
-        let Some(n) = u32_leb(s, pos) else { return Err(MALFORMED) };
-        let Some(t) = byte(s, pos) else { return Err(MALFORMED) };
-        if n != 1 {
-            return Err(INVALID);
+        if live {
+            b.call(CALL_TABLE, t as u64, m.types[k].params.len(), m.types[k].results.len())?;
         }
-        if t != I32 && t != I64 && t != F32 && t != F64 {
-            return Err(UNSUPPORTED);
+    } else if op == 0x1a {
+        if live {
+            b.pop()?;
         }
-        b.code.push(ins(0x1b));
-    } else if op == 0x20 || op == 0x21 || op == 0x22 {
-        let Some(i) = u32_leb(s, pos) else { return Err(MALFORMED) };
-        if i as usize >= cx.all_locals {
-            return Err(INVALID);
+    } else if op == 0x1b || op == 0x1c {
+        if op == 0x1c {
+            let Some(n) = u32_leb(s, pos) else { return Err(MALFORMED) };
+            let Some(t) = byte(s, pos) else { return Err(MALFORMED) };
+            if n != 1 {
+                return Err(INVALID);
+            }
+            if t != I32 && t != I64 && t != F32 && t != F64 {
+                return Err(UNSUPPORTED);
+            }
         }
-        b.code.push(Ins { op, a: i, b: 0, x: 0, v: 0 });
+        if live {
+            b.select()?;
+        }
     } else if op == 0x23 || op == 0x24 {
         let Some(i) = u32_leb(s, pos) else { return Err(MALFORMED) };
         if i as usize >= m.globals.len() {
@@ -239,13 +1215,23 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
         if op == 0x24 && !m.globals[i as usize].mutable {
             return Err(INVALID);
         }
-        b.code.push(Ins { op, a: i, b: 0, x: 0, v: 0 });
-    } else if op >= 0x28 && op <= 0x3e {
-        let offset = memarg(s, pos, natural(op))?;
-        if !cx.has_memory {
-            return Err(INVALID);
+        if live {
+            if op == 0x23 {
+                let a = b.place(b.height);
+                b.result(GLOBAL_GET, a, 0, 0, i as u64)?;
+                b.push_slot()?;
+            } else {
+                let it = b.pop()?;
+                let a = b.operand(it, b.height)?;
+                b.make(GLOBAL_SET, a, 0, 0, i as u64, STEP)?;
+            }
         }
-        b.code.push(Ins { op, a: offset, b: 0, x: 0, v: 0 });
+    } else if op == 0x00 {
+        if live {
+            b.make(TRAP, 0, 0, 0, crate::exec::UNREACHABLE as u64, FIXED)?;
+            b.dead();
+        }
+    } else if op == 0x01 {
     } else if op == 0x3f || op == 0x40 {
         let Some(z) = byte(s, pos) else { return Err(MALFORMED) };
         if z != 0 {
@@ -254,13 +1240,20 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
         if !cx.has_memory {
             return Err(INVALID);
         }
-        b.code.push(ins(op));
-    } else if op == 0x41 {
-        let Some(v) = s32_leb(s, pos) else { return Err(MALFORMED) };
-        b.code.push(Ins { op, a: 0, b: 0, x: 0, v: v as u64 });
+        if live {
+            if op == 0x3f {
+                let a = b.place(b.height);
+                b.result(MEMORY_SIZE, a, 0, 0, 0)?;
+            } else {
+                b.bulk(op, 0, 1)?;
+            }
+            b.push_slot()?;
+        }
     } else if op == 0x42 {
         let Some(v) = s64_leb(s, pos) else { return Err(MALFORMED) };
-        b.code.push(Ins { op, a: 0, b: 0, x: 0, v });
+        if live {
+            b.push(Value { kind: CONSTANT, v })?;
+        }
     } else if op == 0x43 || op == 0x44 {
         let n = if op == 0x43 { 4 } else { 8 };
         let Some(raw) = bytes(s, pos, n) else { return Err(MALFORMED) };
@@ -270,13 +1263,15 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
             i -= 1;
             v = (v << 8) | (raw[i] as u64);
         }
-        b.code.push(Ins { op, a: 0, b: 0, x: 0, v });
-    } else if is_float(op) {
-        b.code.push(ins(op));
+        if live {
+            b.push(Value { kind: CONSTANT, v })?;
+        }
     } else if op == 0xfc {
         let Some(sub) = u32_leb(s, pos) else { return Err(MALFORMED) };
         if sub < 8 {
-            b.code.push(ins(0xE0 + sub as u8));
+            if live {
+                b.unary(FLOAT_1, 0xE0 + sub as u64)?;
+            }
         } else if sub == 8 || sub == 9 {
             let Some(d) = u32_leb(s, pos) else { return Err(MALFORMED) };
             // Both need the data count section, and a segment that it counts.
@@ -293,7 +1288,9 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
                     return Err(INVALID);
                 }
             }
-            b.code.push(Ins { op: if sub == 8 { 0xF2 } else { 0xF3 }, a: d, b: 0, x: 0, v: 0 });
+            if live {
+                b.bulk(if sub == 8 { 0xF2 } else { 0xF3 }, d, if sub == 8 { 3 } else { 0 })?;
+            }
         } else if sub == 10 {
             let Some(z1) = byte(s, pos) else { return Err(MALFORMED) };
             let Some(z2) = byte(s, pos) else { return Err(MALFORMED) };
@@ -303,7 +1300,9 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
             if !cx.has_memory {
                 return Err(INVALID);
             }
-            b.code.push(ins(0xF0));
+            if live {
+                b.bulk(0xF0, 0, 3)?;
+            }
         } else if sub == 11 {
             let Some(z) = byte(s, pos) else { return Err(MALFORMED) };
             if z != 0 {
@@ -312,7 +1311,9 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
             if !cx.has_memory {
                 return Err(INVALID);
             }
-            b.code.push(ins(0xF1));
+            if live {
+                b.bulk(0xF1, 0, 3)?;
+            }
         } else {
             return Err(UNSUPPORTED);
         }
@@ -326,11 +1327,11 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
     Ok(())
 }
 
-/// Function k of the code section, which the module defines.
-/// It may have at most `budget` instructions, needs the data count section's count, if any, and pays
-/// for what it keeps out of `memory`.
+/// Function k of the code section, which the module defines, and how many instructions it has in WebAssembly.
+/// It may have at most `budget` of them, needs the data count section's count, if any, and pays for what
+/// it keeps out of `memory`.
 #[total]
-pub fn function(s: &[u8], m: &Module, k: usize, budget: usize, data_count: Option<u32>, memory: &mut usize) -> Result<Func, u8>
+pub fn function(s: &[u8], m: &Module, k: usize, budget: usize, data_count: Option<u32>, b: &mut Builder, memory: &mut usize) -> Result<(Func, usize), u8>
     ensures falls { memory.new ≤ memory.old }
 {
     if k >= m.func_types.len() {
@@ -341,6 +1342,7 @@ pub fn function(s: &[u8], m: &Module, k: usize, budget: usize, data_count: Optio
         return Err(INVALID);
     }
     let nparams = m.types[ty].params.len();
+    let results = m.types[ty].results.len();
     let mut pos = 0;
     // Locals.
     let Some(groups) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
@@ -362,44 +1364,50 @@ pub fn function(s: &[u8], m: &Module, k: usize, budget: usize, data_count: Optio
     if nparams > MAX_LOCALS {
         return Err(UNSUPPORTED);
     }
-    let all_locals = nparams + locals;
-    let funcs = m.func_count();
-    let nglobals = m.globals.len();
-    let has_table = m.table.is_some();
-    let has_memory = m.memory.is_some();
+    if nparams + locals > MAX_SLOTS || results > MAX_VALUES {
+        return Err(TOO_LARGE);
+    }
+    b.code.clear();
+    b.open.clear();
+    b.top.clear();
+    b.height = 0;
+    b.locals = nparams + locals;
+    b.results = results;
+    b.cost = 0;
+    b.last = FIXED;
+    b.live = true;
+    b.ended = false;
+    b.memory = *memory;
 
-    let cx = Context { all_locals, funcs, nglobals, has_table, has_memory, data_count, memory: *memory };
-    let mut b = Builder { code: Vec::new(), targets: Vec::new(), open: Vec::new(), ended: false, room: 0 };
+    let cx = Context { funcs: m.func_count(), has_table: m.table.is_some(), has_memory: m.memory.is_some(), data_count };
+    let mut count = 0;
     while pos < s.len() {
         if b.ended {
             return Err(MALFORMED);
         }
-        if b.code.len() >= budget {
+        if count >= budget {
             return Err(TOO_LARGE);
         }
-        if b.code.len() >= b.room {
-            b.room = if b.room == 0 { 4 } else { b.room.saturating_mul(2) };
-            if growing(b.room, b.targets.len()) > *memory {
-                return Err(TOO_LARGE);
-            }
-        }
+        count += 1;
         let Some(op) = byte(s, &mut pos) else { return Err(MALFORMED) };
-        instruction(op, s, &mut pos, m, cx, &mut b)?;
+        instruction(op, s, &mut pos, m, cx, b)?;
     }
-    let Builder { code, targets, open: _, ended, room } = b;
-    if !ended {
+    if !b.ended {
         return Err(MALFORMED);
     }
-    // What the function keeps is paid for. A short list is copied, so that it takes no more than its
-    // length, while the memory it was decoded in is still held. A long one stays as it grew.
-    let room = if room <= SHORT { code.len() } else { room };
-    let slots = if targets.len() <= SHORT { targets.len() } else { targets.len().saturating_mul(2) };
-    take(memory, block(room.saturating_mul(INS_BYTES)))?;
-    take(memory, block(slots.saturating_mul(4)))?;
-    if room <= SHORT && growing(room.saturating_mul(2), slots) > *memory {
-        return Err(TOO_LARGE);
-    }
-    let code = if room <= SHORT { exact(&code) } else { code };
-    let targets = if slots <= SHORT { exact(&targets) } else { targets };
-    Ok(Func { ty, locals, code, targets })
+    // What the function keeps is paid for. Short code is copied, so that it takes no more than its length,
+    // while the memory it was made in is still held. Long code stays as it grew.
+    let n = b.code.len();
+    let code = if n <= SHORT {
+        take(memory, block(n.saturating_mul(INS_BYTES)))?;
+        if growing(b.code_room, b.open_room) > *memory {
+            return Err(TOO_LARGE);
+        }
+        exact(&b.code)
+    } else {
+        take(memory, block(b.code_room.saturating_mul(INS_BYTES)))?;
+        b.code_room = 0;
+        core::mem::replace(&mut b.code, Vec::new())
+    };
+    Ok((Func { code, params: nparams, locals }, count))
 }

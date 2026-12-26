@@ -67,9 +67,20 @@ compile-function = record {
   loop-pos-measure = λ now. length now.s - now.pos;
 }
 
+abbrev pub compile-impl-Builder-settle : given.compile-impl-Builder-settle-given
+compile-impl-Builder-settle = record { loop-i = λ _. ⊤; loop-i-measure = λ now. now.n - now.i }
+
+abbrev pub compile-impl-Builder-keep : given.compile-impl-Builder-keep-given
+compile-impl-Builder-keep = record { loop-i = λ _. ⊤; loop-i-measure = λ now. now.n - now.i }
+
+abbrev pub compile-impl-Builder-land : given.compile-impl-Builder-land-given
+compile-impl-Builder-land = record { loop-at = λ _. ⊤; loop-at-measure = λ now. now.at }
+
+abbrev pub compile-table : given.compile-table-given
+compile-table = record { loop-i = λ now. now.args.pos.old ≤ now.pos.old }
+
 abbrev pub compile-instruction : given.compile-instruction-given
 compile-instruction = record {
-  loop-s = λ now. now.args.pos.old ≤ now.pos.old;
   loop-i = λ now. now.i ≤ length now.raw.now;
   loop-i-measure = λ now. now.i;
 }
@@ -87,23 +98,15 @@ reader-s_leb = record {
       × (now.args.pos.old ≤ length now.b.now → now.pos.old ≤ length now.b.now);
 }
 
-abbrev pub exec-load : given.exec-load-given
-exec-load = record { loop-i = λ now. now.i ≤ length now.bytes.now; loop-i-measure = λ now. now.i }
-
-abbrev pub exec-keep : given.exec-keep-given
-exec-keep = record { loop-i = λ _. ⊤; loop-i-measure = λ now. now.arity - now.i }
-
-abbrev pub exec-enter : given.exec-enter-given
-exec-enter = record { loop-i = λ _. ⊤; loop-i-measure = λ now. now.func.locals - now.i }
-
-abbrev pub exec-invoke : given.exec-invoke-given
-exec-invoke = record {
-  loop-i = λ _. ⊤;
-  loop-i-measure = λ now. length now.values - now.i;
-  loop-left = λ now. (now.inst.old.module ≡ now.args.inst.old.module)
-      × (now.inst.old.table ≡ now.args.inst.old.table) × (now.h.old.input ≡ now.args.h.old.input);
-  loop-left-measure = λ now. now.left;
+abbrev pub exec-steps : given.exec-steps-given
+exec-steps = record {
+  loop-pc = λ now. now.left ≤ now.left-initial;
+  -- An instruction takes fuel, or the next one is further on.
+  loop-pc-measure = λ now. now.left * 18446744073709551616 + (18446744073709551615 - now.pc);
 }
+
+abbrev pub exec-run : given.exec-run-given
+exec-run = record { loop-f = λ now. length now.stack.old ≡ 1114112; loop-f-measure = λ now. now.left }
 
 abbrev pub exec-instantiate : given.exec-instantiate-given
 exec-instantiate = record {
@@ -122,12 +125,7 @@ exec-instantiate = record {
 }
 
 abbrev pub host-call : given.host-call-given
-host-call = record {
-  loop-i = λ _. ⊤;
-  loop-i-measure = λ now. length now.bytes - now.i;
-  loop-i-then-id-eq6 = λ now. now.h.old.input ≡ now.args.h.old.input;
-  loop-i-then-id-eq6-measure = λ now. now.np - now.i;
-}
+host-call = record { loop-i = λ _. ⊤; loop-i-measure = λ now. length now.bytes - now.i }
 
 abbrev pub job-find_export : given.job-find_export-given
 job-find_export = record { loop-i = λ _. ⊤; loop-i-measure = λ now. length now.m.exports - now.i }

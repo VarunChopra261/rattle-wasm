@@ -135,7 +135,8 @@ fn invoke(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) ->
         push_str(&mut h.out, b"error: wrong arguments\n");
         return true;
     }
-    match exec::invoke(inst, h, f, &args, fuel) {
+    let gives = inst.module.types[t].results.len();
+    match exec::invoke(inst, h, f, &args, gives, fuel) {
         Ok(results) => {
             if t >= inst.module.types.len() {
                 trap(&mut h.out, exec::INVALID_CODE);
@@ -227,7 +228,7 @@ pub fn run(job: &[u8]) -> Vec<u8> {
     };
     let mut h = Host { input, out, echo: flags & 1 != 0 };
     if let Some(f) = start {
-        if let Err(code) = exec::invoke(&mut inst, &mut h, f, &[], start_fuel) {
+        if let Err(code) = exec::invoke(&mut inst, &mut h, f, &[], 0, start_fuel) {
             push_str(&mut h.out, b"module: ");
             trap(&mut h.out, code);
             let Host { input: _, out, echo: _ } = h;
