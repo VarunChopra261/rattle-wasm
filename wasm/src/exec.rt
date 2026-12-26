@@ -52,12 +52,20 @@ pub struct Instance {
     stack: Vec<u64>,
 }
 
-/// A caller's place, kept while it waits: its function, its next instruction and its first slot.
+/// A call's place: its function, its next instruction and its first slot.
 #[derive(Clone, Copy)]
 struct Frame {
     f: usize,
     pc: usize,
     base: usize,
+}
+
+/// Where a run is: the call that runs, how many callers wait, and the fuel that is left.
+#[derive(Clone, Copy)]
+struct Place {
+    now: Frame,
+    depth: usize,
+    left: u64,
 }
 
 #[total]
@@ -427,6 +435,9 @@ fn call_host(input: &[u8], out: &mut Vec<u8>, echo: bool, module: &Module, memor
     host::call(input, out, echo, memory, near, module.imports[f].host, x, fuel)
 }
 
+/// No function.
+const NOWHERE: usize = usize::MAX;
+
 /// Runs an instruction that works on more than slots, or that is long. For a call through the table, gives
 /// the module's own function to call, and otherwise `NOWHERE`.
 #[total]
@@ -459,11 +470,12 @@ fn other(i: Ins, r: &mut [u64], module: &Module, memory: &mut Memory, table: &[u
     Ok(NOWHERE)
 }
 
-/// Gets ready to run the module's own function k with its parameters from slot `base` on: pays for the call,
-/// and zeroes its other locals.
+/// Starts a call of the module's own function k, whose parameters are from slot `base` on: pays for it, and
+/// zeroes its other locals. Gives the fuel that is left.
 #[total]
-fn enter(module: &Module, near: &mut Near, stack: &mut [u64], k: usize, base: usize, fuel: &mut u64) -> Result<(), u8>
-    ensures fuel { fuel.new ≤ fuel.old }
+#[inline(always)]
+fn enter(module: &Module, near: &mut Near, stack: &mut [u64], k: usize, base: usize, left: u64) -> Result<u64, u8>
+    ensures { (n : ℕ) → result ≡ Ok n → n ≤ left }
 {
     if k >= module.funcs.len() {
         return Err(INVALID_CODE);
@@ -480,13 +492,18 @@ fn enter(module: &Module, near: &mut Near, stack: &mut [u64], k: usize, base: us
     if from + n > stack.len() {
         return Err(CALL_STACK);
     }
-    // Its record, its type and its code are apart.
-    charge(fuel, near.place(FUNCTION, k as u64, 2 * FAR))?;
-    // A call is more work than other instructions, and each local is zeroed: 8 bytes.
-    charge(fuel, 1)?;
-    charge(fuel, for_bytes(n as u64 * 8))?;
-    stack[from..from + n].fill(0);
-    Ok(())
+    // Its record, its type and its code are apart. A call is more work than other instructions, and each
+    // local is zeroed: 8 bytes.
+    let cost = near.place(FUNCTION, k as u64, 2 * FAR).saturating_add(1 + n as u64 / 8);
+    if left < cost {
+        return Err(FUEL);
+    }
+    let mut i = from;
+    while i < from + n && i < stack.len() {
+        stack[i] = 0;
+        i += 1;
+    }
+    Ok(left - cost)
 }
 
 /// Copies `n` values from slot `from` on to slot `to` on.
@@ -500,389 +517,23 @@ fn shift(r: &mut [u64], from: usize, to: usize, n: usize) -> bool {
     true
 }
 
-/// How a run of instructions in one call ended, apart from traps.
-const RETURNED: u8 = 0;
-const CALLS: u8 = 1;
-const OTHER: u8 = 2;
-
-/// No function.
-const NOWHERE: usize = usize::MAX;
-
-/// How a stay in one call ended, where it goes on, and the fuel that is left. A stay that ends with `CALLS`
-/// calls function `next` with its first slot at `at`.
-#[derive(Clone, Copy)]
-struct Stay {
-    then: u8,
-    pc: usize,
-    left: u64,
-    next: usize,
-    at: usize,
-}
-
-/// Runs the instructions of function f from `pc` on, until one calls, returns or is done elsewhere.
+/// Runs from `place` on, until the first call returns (true) or an instruction has to be done elsewhere
+/// (false), and leaves where it is in `place`. The callers that wait are the first `depth` of `frames`.
 ///
-/// Each takes fuel or is further on than the one before: that is why this ends. An instruction names
-/// slots by 16 bits and `r` has 65,536, so no slot can be out of bounds. This calls no other function, so
-/// that the compiler can keep all that it uses in registers.
+/// Each time round the outer loop is one stay in one call, which has to take fuel. The inner loop runs its
+/// instructions: each takes fuel or is further on than the one before. That is why this ends. An instruction
+/// names slots by 16 bits and `r` has 65,536, so no slot can be out of bounds. This calls no other function,
+/// so that the compiler can keep all that it uses in registers.
 #[total]
 #[inline(never)]
-fn steps(code: &[Ins], r: &mut [u64], memory: &mut Memory, globals: &mut [u64], near: &mut Near, f: usize, start: usize, fuel: u64) -> Result<Stay, u8>
-    ensures { (s : _) → result ≡ Ok s → s.left ≤ fuel }
-{
-    if r.len() != WINDOW {
-        return Err(INVALID_CODE);
-    }
-    let mut pc = start;
-    let mut left = fuel;
-    loop {
-        if pc >= code.len() {
-            return Err(INVALID_CODE);
-        }
-        let i = &code[pc];
-        let n = i.n as u64;
-        if left < n {
-            return Err(FUEL);
-        }
-        left -= n;
-        pc += 1;
-        let a = i.a as usize;
-        let b = i.b as usize;
-        let c = i.c as usize;
-        // Where to go on, and the fuel that this takes besides `n`.
-        let mut to = pc;
-        let mut more: u64 = 0;
-        match i.op {
-            TRAP => { return Err((i.v & 0xff) as u8) }
-            CHARGE => { more = i.v; }
-            COPY => { r[a] = r[b]; }
-            CONST => { r[a] = i.v; }
-            JUMP => { to = target(i.v); }
-            JUMP_1 => { r[a] = r[b]; to = target(i.v); }
-            TABLE => {
-                let k = if lo(r[a]) < lo(i.v) { target(r[a]) } else { target(i.v) };
-                if k > code.len() - pc { return Err(INVALID_CODE) }
-                to = pc + k;
-            }
-            RETURN => { return Ok(Stay { then: RETURNED, pc, left, next: 0, at: 0 }) }
-            RETURN_1 => { r[0] = r[b]; return Ok(Stay { then: RETURNED, pc, left, next: 0, at: 0 }) }
-            CALL => { return Ok(Stay { then: CALLS, pc, left, next: target(i.v), at: a }) }
-            SELECT => { r[a] = if lo(r[(i.v & 0xffff) as usize]) != 0 { r[b] } else { r[c] }; }
-            GLOBAL_GET => {
-                let g = target(i.v);
-                if g >= globals.len() { return Err(INVALID_CODE) }
-                more = near.place(GLOBAL, g as u64 >> 9, FAR);
-                r[a] = globals[g];
-            }
-            GLOBAL_SET => {
-                let g = target(i.v);
-                if g >= globals.len() { return Err(INVALID_CODE) }
-                more = near.place(GLOBAL, g as u64 >> 9, FAR);
-                globals[g] = r[a];
-            }
-            MEMORY_SIZE => { r[a] = memory.pages() as u64; }
-            EQZ_32 => { r[a] = flag(lo(r[b]) == 0); }
-            EQZ_64 => { r[a] = flag(r[b] == 0); }
-            WRAP => { r[a] = lo(r[b]) as u64; }
-            EXTEND_8_32 => { r[a] = ((((r[b] & 0xff) as u8).cast_signed() as i32).cast_unsigned()) as u64; }
-            EXTEND_16_32 => { r[a] = ((((r[b] & 0xffff) as u16).cast_signed() as i32).cast_unsigned()) as u64; }
-            EXTEND_32_64 => { r[a] = (lo(r[b]).cast_signed() as i64).cast_unsigned(); }
-            LOAD_8 => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                let Some(x) = load8(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
-                r[a] = x as u64;
-                more = near.page(at, offset);
-            }
-            LOAD_16 => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                let Some(x) = load16(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
-                r[a] = x as u64;
-                more = near.page(at, offset);
-            }
-            LOAD_32 => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                let Some(x) = load32(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
-                r[a] = x as u64;
-                more = near.page(at, offset);
-            }
-            LOAD_64 => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                let Some(x) = load64(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
-                r[a] = x;
-                more = near.page(at, offset);
-            }
-            LOAD_8_S32 => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                let Some(x) = load8(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
-                r[a] = ((x.cast_signed() as i32).cast_unsigned()) as u64;
-                more = near.page(at, offset);
-            }
-            LOAD_16_S32 => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                let Some(x) = load16(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
-                r[a] = ((x.cast_signed() as i32).cast_unsigned()) as u64;
-                more = near.page(at, offset);
-            }
-            LOAD_8_S64 => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                let Some(x) = load8(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
-                r[a] = (x.cast_signed() as i64).cast_unsigned();
-                more = near.page(at, offset);
-            }
-            LOAD_16_S64 => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                let Some(x) = load16(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
-                r[a] = (x.cast_signed() as i64).cast_unsigned();
-                more = near.page(at, offset);
-            }
-            LOAD_32_S64 => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                let Some(x) = load32(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
-                r[a] = (x.cast_signed() as i64).cast_unsigned();
-                more = near.page(at, offset);
-            }
-            STORE_8 => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                if !store8(memory, at, offset, r[a]) { return Err(OUT_OF_BOUNDS) }
-                more = near.page(at, offset);
-            }
-            STORE_16 => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                if !store16(memory, at, offset, r[a]) { return Err(OUT_OF_BOUNDS) }
-                more = near.page(at, offset);
-            }
-            STORE_32 => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                if !store32(memory, at, offset, r[a]) { return Err(OUT_OF_BOUNDS) }
-                more = near.page(at, offset);
-            }
-            STORE_64 => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                if !store64(memory, at, offset, r[a]) { return Err(OUT_OF_BOUNDS) }
-                more = near.page(at, offset);
-            }
-            STORE_8K => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                if !store8(memory, at, offset, i.v >> 32) { return Err(OUT_OF_BOUNDS) }
-                more = near.page(at, offset);
-            }
-            STORE_16K => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                if !store16(memory, at, offset, i.v >> 32) { return Err(OUT_OF_BOUNDS) }
-                more = near.page(at, offset);
-            }
-            STORE_32K => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                if !store32(memory, at, offset, i.v >> 32) { return Err(OUT_OF_BOUNDS) }
-                more = near.page(at, offset);
-            }
-            STORE_64K => {
-                let (at, offset) = (lo(r[b]), lo(i.v));
-                if !store64(memory, at, offset, i.v >> 32) { return Err(OUT_OF_BOUNDS) }
-                more = near.page(at, offset);
-            }
-            IF => { if lo(r[a]) != 0 { to = target(i.v); } }
-            UNLESS => { if lo(r[a]) == 0 { to = target(i.v); } }
-            // IF_32: eq, ne, lt_s, lt_u, gt_s, gt_u, le_s, le_u, ge_s, ge_u, and the same order in each ten
-            50 => { if lo(r[a]) == lo(r[b]) { to = target(i.v); } }
-            51 => { if lo(r[a]) != lo(r[b]) { to = target(i.v); } }
-            52 => { if lo(r[a]).cast_signed() < lo(r[b]).cast_signed() { to = target(i.v); } }
-            53 => { if lo(r[a]) < lo(r[b]) { to = target(i.v); } }
-            54 => { if lo(r[a]).cast_signed() > lo(r[b]).cast_signed() { to = target(i.v); } }
-            55 => { if lo(r[a]) > lo(r[b]) { to = target(i.v); } }
-            56 => { if lo(r[a]).cast_signed() <= lo(r[b]).cast_signed() { to = target(i.v); } }
-            57 => { if lo(r[a]) <= lo(r[b]) { to = target(i.v); } }
-            58 => { if lo(r[a]).cast_signed() >= lo(r[b]).cast_signed() { to = target(i.v); } }
-            59 => { if lo(r[a]) >= lo(r[b]) { to = target(i.v); } }
-            // IF_64
-            60 => { if r[a] == r[b] { to = target(i.v); } }
-            61 => { if r[a] != r[b] { to = target(i.v); } }
-            62 => { if r[a].cast_signed() < r[b].cast_signed() { to = target(i.v); } }
-            63 => { if r[a] < r[b] { to = target(i.v); } }
-            64 => { if r[a].cast_signed() > r[b].cast_signed() { to = target(i.v); } }
-            65 => { if r[a] > r[b] { to = target(i.v); } }
-            66 => { if r[a].cast_signed() <= r[b].cast_signed() { to = target(i.v); } }
-            67 => { if r[a] <= r[b] { to = target(i.v); } }
-            68 => { if r[a].cast_signed() >= r[b].cast_signed() { to = target(i.v); } }
-            69 => { if r[a] >= r[b] { to = target(i.v); } }
-            // IF_32K
-            70 => { if lo(r[a]) == hi(i.v) { to = target(i.v); } }
-            71 => { if lo(r[a]) != hi(i.v) { to = target(i.v); } }
-            72 => { if lo(r[a]).cast_signed() < hi(i.v).cast_signed() { to = target(i.v); } }
-            73 => { if lo(r[a]) < hi(i.v) { to = target(i.v); } }
-            74 => { if lo(r[a]).cast_signed() > hi(i.v).cast_signed() { to = target(i.v); } }
-            75 => { if lo(r[a]) > hi(i.v) { to = target(i.v); } }
-            76 => { if lo(r[a]).cast_signed() <= hi(i.v).cast_signed() { to = target(i.v); } }
-            77 => { if lo(r[a]) <= hi(i.v) { to = target(i.v); } }
-            78 => { if lo(r[a]).cast_signed() >= hi(i.v).cast_signed() { to = target(i.v); } }
-            79 => { if lo(r[a]) >= hi(i.v) { to = target(i.v); } }
-            // IF_64K
-            80 => { if r[a] == wide(i.v) { to = target(i.v); } }
-            81 => { if r[a] != wide(i.v) { to = target(i.v); } }
-            82 => { if r[a].cast_signed() < wide(i.v).cast_signed() { to = target(i.v); } }
-            83 => { if r[a] < wide(i.v) { to = target(i.v); } }
-            84 => { if r[a].cast_signed() > wide(i.v).cast_signed() { to = target(i.v); } }
-            85 => { if r[a] > wide(i.v) { to = target(i.v); } }
-            86 => { if r[a].cast_signed() <= wide(i.v).cast_signed() { to = target(i.v); } }
-            87 => { if r[a] <= wide(i.v) { to = target(i.v); } }
-            88 => { if r[a].cast_signed() >= wide(i.v).cast_signed() { to = target(i.v); } }
-            89 => { if r[a] >= wide(i.v) { to = target(i.v); } }
-            // COMPARE_32
-            90 => { r[a] = flag(lo(r[b]) == lo(r[c])); }
-            91 => { r[a] = flag(lo(r[b]) != lo(r[c])); }
-            92 => { r[a] = flag(lo(r[b]).cast_signed() < lo(r[c]).cast_signed()); }
-            93 => { r[a] = flag(lo(r[b]) < lo(r[c])); }
-            94 => { r[a] = flag(lo(r[b]).cast_signed() > lo(r[c]).cast_signed()); }
-            95 => { r[a] = flag(lo(r[b]) > lo(r[c])); }
-            96 => { r[a] = flag(lo(r[b]).cast_signed() <= lo(r[c]).cast_signed()); }
-            97 => { r[a] = flag(lo(r[b]) <= lo(r[c])); }
-            98 => { r[a] = flag(lo(r[b]).cast_signed() >= lo(r[c]).cast_signed()); }
-            99 => { r[a] = flag(lo(r[b]) >= lo(r[c])); }
-            // COMPARE_64
-            100 => { r[a] = flag(r[b] == r[c]); }
-            101 => { r[a] = flag(r[b] != r[c]); }
-            102 => { r[a] = flag(r[b].cast_signed() < r[c].cast_signed()); }
-            103 => { r[a] = flag(r[b] < r[c]); }
-            104 => { r[a] = flag(r[b].cast_signed() > r[c].cast_signed()); }
-            105 => { r[a] = flag(r[b] > r[c]); }
-            106 => { r[a] = flag(r[b].cast_signed() <= r[c].cast_signed()); }
-            107 => { r[a] = flag(r[b] <= r[c]); }
-            108 => { r[a] = flag(r[b].cast_signed() >= r[c].cast_signed()); }
-            109 => { r[a] = flag(r[b] >= r[c]); }
-            // COMPARE_32K
-            110 => { r[a] = flag(lo(r[b]) == lo(i.v)); }
-            111 => { r[a] = flag(lo(r[b]) != lo(i.v)); }
-            112 => { r[a] = flag(lo(r[b]).cast_signed() < lo(i.v).cast_signed()); }
-            113 => { r[a] = flag(lo(r[b]) < lo(i.v)); }
-            114 => { r[a] = flag(lo(r[b]).cast_signed() > lo(i.v).cast_signed()); }
-            115 => { r[a] = flag(lo(r[b]) > lo(i.v)); }
-            116 => { r[a] = flag(lo(r[b]).cast_signed() <= lo(i.v).cast_signed()); }
-            117 => { r[a] = flag(lo(r[b]) <= lo(i.v)); }
-            118 => { r[a] = flag(lo(r[b]).cast_signed() >= lo(i.v).cast_signed()); }
-            119 => { r[a] = flag(lo(r[b]) >= lo(i.v)); }
-            // COMPARE_64K
-            120 => { r[a] = flag(r[b] == i.v); }
-            121 => { r[a] = flag(r[b] != i.v); }
-            122 => { r[a] = flag(r[b].cast_signed() < i.v.cast_signed()); }
-            123 => { r[a] = flag(r[b] < i.v); }
-            124 => { r[a] = flag(r[b].cast_signed() > i.v.cast_signed()); }
-            125 => { r[a] = flag(r[b] > i.v); }
-            126 => { r[a] = flag(r[b].cast_signed() <= i.v.cast_signed()); }
-            127 => { r[a] = flag(r[b] <= i.v); }
-            128 => { r[a] = flag(r[b].cast_signed() >= i.v.cast_signed()); }
-            129 => { r[a] = flag(r[b] >= i.v); }
-            // MATH_32: add, sub, mul, div_s, div_u, rem_s, rem_u, and, or, xor, shl, shr_s, shr_u, rotl, rotr, and the same order in each fifteen
-            130 => { r[a] = lo(r[b]).wrapping_add(lo(r[c])) as u64; }
-            131 => { r[a] = lo(r[b]).wrapping_sub(lo(r[c])) as u64; }
-            132 => { r[a] = lo(r[b]).wrapping_mul(lo(r[c])) as u64; }
-            133 => { r[a] = div_s32(lo(r[b]), lo(r[c]))? as u64; }
-            134 => { r[a] = div_u32(lo(r[b]), lo(r[c]))? as u64; }
-            135 => { r[a] = rem_s32(lo(r[b]), lo(r[c]))? as u64; }
-            136 => { r[a] = rem_u32(lo(r[b]), lo(r[c]))? as u64; }
-            137 => { r[a] = (lo(r[b]) & lo(r[c])) as u64; }
-            138 => { r[a] = (lo(r[b]) | lo(r[c])) as u64; }
-            139 => { r[a] = (lo(r[b]) ^ lo(r[c])) as u64; }
-            140 => { r[a] = lo(r[b]).wrapping_shl(lo(r[c])) as u64; }
-            141 => { r[a] = lo(r[b]).cast_signed().wrapping_shr(lo(r[c])).cast_unsigned() as u64; }
-            142 => { r[a] = lo(r[b]).wrapping_shr(lo(r[c])) as u64; }
-            143 => { r[a] = lo(r[b]).rotate_left(lo(r[c]) % 32) as u64; }
-            144 => { r[a] = lo(r[b]).rotate_right(lo(r[c]) % 32) as u64; }
-            // MATH_64
-            145 => { r[a] = r[b].wrapping_add(r[c]); }
-            146 => { r[a] = r[b].wrapping_sub(r[c]); }
-            147 => { r[a] = r[b].wrapping_mul(r[c]); }
-            148 => { r[a] = div_s64(r[b], r[c])?; }
-            149 => { r[a] = div_u64(r[b], r[c])?; }
-            150 => { r[a] = rem_s64(r[b], r[c])?; }
-            151 => { r[a] = rem_u64(r[b], r[c])?; }
-            152 => { r[a] = r[b] & r[c]; }
-            153 => { r[a] = r[b] | r[c]; }
-            154 => { r[a] = r[b] ^ r[c]; }
-            155 => { r[a] = r[b].wrapping_shl(lo(r[c])); }
-            156 => { r[a] = r[b].cast_signed().wrapping_shr(lo(r[c])).cast_unsigned(); }
-            157 => { r[a] = r[b].wrapping_shr(lo(r[c])); }
-            158 => { r[a] = r[b].rotate_left(lo(r[c]) % 64); }
-            159 => { r[a] = r[b].rotate_right(lo(r[c]) % 64); }
-            // MATH_32K
-            160 => { r[a] = lo(r[b]).wrapping_add(lo(i.v)) as u64; }
-            161 => { r[a] = lo(r[b]).wrapping_sub(lo(i.v)) as u64; }
-            162 => { r[a] = lo(r[b]).wrapping_mul(lo(i.v)) as u64; }
-            163 => { r[a] = div_s32(lo(r[b]), lo(i.v))? as u64; }
-            164 => { r[a] = div_u32(lo(r[b]), lo(i.v))? as u64; }
-            165 => { r[a] = rem_s32(lo(r[b]), lo(i.v))? as u64; }
-            166 => { r[a] = rem_u32(lo(r[b]), lo(i.v))? as u64; }
-            167 => { r[a] = (lo(r[b]) & lo(i.v)) as u64; }
-            168 => { r[a] = (lo(r[b]) | lo(i.v)) as u64; }
-            169 => { r[a] = (lo(r[b]) ^ lo(i.v)) as u64; }
-            170 => { r[a] = lo(r[b]).wrapping_shl(lo(i.v)) as u64; }
-            171 => { r[a] = lo(r[b]).cast_signed().wrapping_shr(lo(i.v)).cast_unsigned() as u64; }
-            172 => { r[a] = lo(r[b]).wrapping_shr(lo(i.v)) as u64; }
-            173 => { r[a] = lo(r[b]).rotate_left(lo(i.v) % 32) as u64; }
-            174 => { r[a] = lo(r[b]).rotate_right(lo(i.v) % 32) as u64; }
-            // MATH_64K
-            175 => { r[a] = r[b].wrapping_add(i.v); }
-            176 => { r[a] = r[b].wrapping_sub(i.v); }
-            177 => { r[a] = r[b].wrapping_mul(i.v); }
-            178 => { r[a] = div_s64(r[b], i.v)?; }
-            179 => { r[a] = div_u64(r[b], i.v)?; }
-            180 => { r[a] = rem_s64(r[b], i.v)?; }
-            181 => { r[a] = rem_u64(r[b], i.v)?; }
-            182 => { r[a] = r[b] & i.v; }
-            183 => { r[a] = r[b] | i.v; }
-            184 => { r[a] = r[b] ^ i.v; }
-            185 => { r[a] = r[b].wrapping_shl(lo(i.v)); }
-            186 => { r[a] = r[b].cast_signed().wrapping_shr(lo(i.v)).cast_unsigned(); }
-            187 => { r[a] = r[b].wrapping_shr(lo(i.v)); }
-            188 => { r[a] = r[b].rotate_left(lo(i.v) % 64); }
-            189 => { r[a] = r[b].rotate_right(lo(i.v) % 64); }
-            // FLOAT_32
-            190 => { let (x, slow) = float::add32(r[b], r[c]); r[a] = x; more = slow; }
-            191 => { let (x, slow) = float::sub32(r[b], r[c]); r[a] = x; more = slow; }
-            192 => { let (x, slow) = float::mul32(r[b], r[c]); r[a] = x; more = slow; }
-            193 => { let (x, slow) = float::div32(r[b], r[c]); r[a] = x; more = slow; }
-            // FLOAT_64
-            194 => { let (x, slow) = float::add64(r[b], r[c]); r[a] = x; more = slow; }
-            195 => { let (x, slow) = float::sub64(r[b], r[c]); r[a] = x; more = slow; }
-            196 => { let (x, slow) = float::mul64(r[b], r[c]); r[a] = x; more = slow; }
-            197 => { let (x, slow) = float::div64(r[b], r[c]); r[a] = x; more = slow; }
-            // `run` does the rest.
-            _ => { return Ok(Stay { then: OTHER, pc, left, next: 0, at: 0 }) }
-        }
-        if left < more {
-            return Err(FUEL);
-        }
-        left -= more;
-        if to != pc {
-            // Going back has to have taken fuel, or this might never end.
-            if to < pc && n == 0 {
-                return Err(INVALID_CODE);
-            }
-            let far = near.jump(f, pc, to);
-            if left < far {
-                return Err(FUEL);
-            }
-            left -= far;
-            pc = to;
-        }
-    }
-}
-
-/// Runs the module's own function `first`, whose arguments are the first values of `stack`, and leaves its
-/// results there.
-///
-/// Each time round the loop is one stay in one call.
-#[total]
-fn run(module: &Module, memory: &mut Memory, globals: &mut [u64], table: &[usize], dropped: &mut [bool], input: &[u8], out: &mut Vec<u8>, echo: bool, stack: &mut [u64], first: usize, fuel: u64) -> Result<(), u8>
+fn steps(module: &Module, stack: &mut [u64], frames: &mut [Frame], memory: &mut Memory, globals: &mut [u64], near: &mut Near, place: &mut Place) -> Result<bool, u8>
+    ensures { place.new.left ≤ place.old.left }
 {
     if stack.len() != MAX_STACK + WINDOW {
         return Err(INVALID_CODE);
     }
-    let mut near = Near::new();
-    let mut frames: Vec<Frame> = Vec::new();
-    let mut left = fuel;
-    let mut f = first;
-    let mut pc: usize = 0;
-    let mut base: usize = 0;
-    enter(module, &mut near, stack, f, 0, &mut left)?;
+    let Place { now, mut depth, mut left } = *place;
+    let Frame { mut f, mut pc, mut base } = now;
     loop {
         if f >= module.funcs.len() || base > MAX_STACK {
             return Err(INVALID_CODE);
@@ -890,59 +541,483 @@ fn run(module: &Module, memory: &mut Memory, globals: &mut [u64], table: &[usize
         let code: &[Ins] = &module.funcs[f].code;
         let r: &mut [u64] = &mut stack[base..base + WINDOW];
         let entered = left;
-        let stay = steps(code, r, memory, globals, &mut near, f, pc, left)?;
-        // It has to have taken fuel, or this might never end.
-        if stay.left >= entered {
-            return Err(INVALID_CODE);
-        }
-        left = stay.left;
-        pc = stay.pc;
-        let mut then = stay.then;
-        let mut next = stay.next;
-        let mut at = stay.at;
-        if then == OTHER && pc > 0 && pc <= code.len() {
-            let i = code[pc - 1];
-            if i.op == JUMP_N {
-                if !shift(r, i.b as usize, i.a as usize, i.c as usize) {
-                    return Err(INVALID_CODE);
-                }
-                let to = target(i.v);
-                charge(&mut left, near.jump(f, pc, to))?;
-                pc = to;
-                continue;
-            }
-            if i.op == RETURN_N {
-                if !shift(r, i.b as usize, 0, i.c as usize) {
-                    return Err(INVALID_CODE);
-                }
-                then = RETURNED;
-            } else {
-                next = other(i, r, module, memory, table, dropped, input, out, echo, &mut near, &mut left)?;
-                if next == NOWHERE {
-                    continue;
-                }
-                at = i.a as usize;
-                then = CALLS;
-            }
-        }
-        if then == CALLS {
-            if frames.len() >= MAX_FRAMES {
-                return Err(CALL_STACK);
-            }
-            if at >= WINDOW {
+        // Whether the inner loop ended with a call, of function `next` with its first slot at `at`, or a return.
+        let mut calls = false;
+        let mut next: usize = 0;
+        let mut at: usize = 0;
+        loop {
+            if pc >= code.len() {
                 return Err(INVALID_CODE);
             }
+            let i = &code[pc];
+            let n = i.n as u64;
+            if left < n {
+                return Err(FUEL);
+            }
+            left -= n;
+            pc += 1;
+            let a = i.a as usize;
+            let b = i.b as usize;
+            let c = i.c as usize;
+            // Where to go on, and the fuel that this takes besides `n`.
+            let mut to = pc;
+            let mut more: u64 = 0;
+            match i.op {
+                TRAP => { return Err((i.v & 0xff) as u8) }
+                CHARGE => { more = i.v; }
+                COPY => { r[a] = r[b]; }
+                CONST => { r[a] = i.v; }
+                COPY_2 => { r[a] = r[b]; r[c] = r[(i.v & 0xffff) as usize]; }
+                JUMP => { to = target(i.v); }
+                JUMP_1 => { r[a] = r[b]; to = target(i.v); }
+                TABLE => {
+                    let k = if lo(r[a]) < lo(i.v) { target(r[a]) } else { target(i.v) };
+                    if k > code.len() - pc { return Err(INVALID_CODE) }
+                    to = pc + k;
+                }
+                RETURN => { break; }
+                RETURN_1 => { r[0] = r[b]; break; }
+                CALL => { calls = true; next = target(i.v); at = a; break; }
+                SELECT => { r[a] = if lo(r[(i.v & 0xffff) as usize]) != 0 { r[b] } else { r[c] }; }
+                GLOBAL_GET => {
+                    let g = target(i.v);
+                    if g >= globals.len() { return Err(INVALID_CODE) }
+                    more = near.place(GLOBAL, g as u64 >> 9, FAR);
+                    r[a] = globals[g];
+                }
+                GLOBAL_SET => {
+                    let g = target(i.v);
+                    if g >= globals.len() { return Err(INVALID_CODE) }
+                    more = near.place(GLOBAL, g as u64 >> 9, FAR);
+                    globals[g] = r[a];
+                }
+                MEMORY_SIZE => { r[a] = memory.pages() as u64; }
+                EQZ_32 => { r[a] = flag(lo(r[b]) == 0); }
+                EQZ_64 => { r[a] = flag(r[b] == 0); }
+                WRAP => { r[a] = lo(r[b]) as u64; }
+                EXTEND_8_32 => { r[a] = ((((r[b] & 0xff) as u8).cast_signed() as i32).cast_unsigned()) as u64; }
+                EXTEND_16_32 => { r[a] = ((((r[b] & 0xffff) as u16).cast_signed() as i32).cast_unsigned()) as u64; }
+                EXTEND_32_64 => { r[a] = (lo(r[b]).cast_signed() as i64).cast_unsigned(); }
+                LOAD_8 => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    let Some(x) = load8(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
+                    r[a] = x as u64;
+                    more = near.page(at, offset);
+                }
+                LOAD_16 => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    let Some(x) = load16(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
+                    r[a] = x as u64;
+                    more = near.page(at, offset);
+                }
+                LOAD_32 => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    let Some(x) = load32(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
+                    r[a] = x as u64;
+                    more = near.page(at, offset);
+                }
+                LOAD_64 => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    let Some(x) = load64(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
+                    r[a] = x;
+                    more = near.page(at, offset);
+                }
+                LOAD_8_S32 => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    let Some(x) = load8(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
+                    r[a] = ((x.cast_signed() as i32).cast_unsigned()) as u64;
+                    more = near.page(at, offset);
+                }
+                LOAD_16_S32 => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    let Some(x) = load16(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
+                    r[a] = ((x.cast_signed() as i32).cast_unsigned()) as u64;
+                    more = near.page(at, offset);
+                }
+                LOAD_8_S64 => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    let Some(x) = load8(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
+                    r[a] = (x.cast_signed() as i64).cast_unsigned();
+                    more = near.page(at, offset);
+                }
+                LOAD_16_S64 => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    let Some(x) = load16(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
+                    r[a] = (x.cast_signed() as i64).cast_unsigned();
+                    more = near.page(at, offset);
+                }
+                LOAD_32_S64 => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    let Some(x) = load32(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
+                    r[a] = (x.cast_signed() as i64).cast_unsigned();
+                    more = near.page(at, offset);
+                }
+                STORE_8 => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    if !store8(memory, at, offset, r[a]) { return Err(OUT_OF_BOUNDS) }
+                    more = near.page(at, offset);
+                }
+                STORE_16 => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    if !store16(memory, at, offset, r[a]) { return Err(OUT_OF_BOUNDS) }
+                    more = near.page(at, offset);
+                }
+                STORE_32 => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    if !store32(memory, at, offset, r[a]) { return Err(OUT_OF_BOUNDS) }
+                    more = near.page(at, offset);
+                }
+                STORE_64 => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    if !store64(memory, at, offset, r[a]) { return Err(OUT_OF_BOUNDS) }
+                    more = near.page(at, offset);
+                }
+                STORE_8K => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    if !store8(memory, at, offset, i.v >> 32) { return Err(OUT_OF_BOUNDS) }
+                    more = near.page(at, offset);
+                }
+                STORE_16K => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    if !store16(memory, at, offset, i.v >> 32) { return Err(OUT_OF_BOUNDS) }
+                    more = near.page(at, offset);
+                }
+                STORE_32K => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    if !store32(memory, at, offset, i.v >> 32) { return Err(OUT_OF_BOUNDS) }
+                    more = near.page(at, offset);
+                }
+                STORE_64K => {
+                    let (at, offset) = (lo(r[b]), lo(i.v));
+                    if !store64(memory, at, offset, i.v >> 32) { return Err(OUT_OF_BOUNDS) }
+                    more = near.page(at, offset);
+                }
+                IF => { if lo(r[a]) != 0 { to = target(i.v); } }
+                UNLESS => { if lo(r[a]) == 0 { to = target(i.v); } }
+                IF_AND => { if lo(r[a]) & hi(i.v) != 0 { to = target(i.v); } }
+                UNLESS_AND => { if lo(r[a]) & hi(i.v) == 0 { to = target(i.v); } }
+                // IF_32: eq, ne, lt_s, lt_u, gt_s, gt_u, le_s, le_u, ge_s, ge_u, and the same order in each ten
+                50 => { if lo(r[a]) == lo(r[b]) { to = target(i.v); } }
+                51 => { if lo(r[a]) != lo(r[b]) { to = target(i.v); } }
+                52 => { if lo(r[a]).cast_signed() < lo(r[b]).cast_signed() { to = target(i.v); } }
+                53 => { if lo(r[a]) < lo(r[b]) { to = target(i.v); } }
+                54 => { if lo(r[a]).cast_signed() > lo(r[b]).cast_signed() { to = target(i.v); } }
+                55 => { if lo(r[a]) > lo(r[b]) { to = target(i.v); } }
+                56 => { if lo(r[a]).cast_signed() <= lo(r[b]).cast_signed() { to = target(i.v); } }
+                57 => { if lo(r[a]) <= lo(r[b]) { to = target(i.v); } }
+                58 => { if lo(r[a]).cast_signed() >= lo(r[b]).cast_signed() { to = target(i.v); } }
+                59 => { if lo(r[a]) >= lo(r[b]) { to = target(i.v); } }
+                // IF_64
+                60 => { if r[a] == r[b] { to = target(i.v); } }
+                61 => { if r[a] != r[b] { to = target(i.v); } }
+                62 => { if r[a].cast_signed() < r[b].cast_signed() { to = target(i.v); } }
+                63 => { if r[a] < r[b] { to = target(i.v); } }
+                64 => { if r[a].cast_signed() > r[b].cast_signed() { to = target(i.v); } }
+                65 => { if r[a] > r[b] { to = target(i.v); } }
+                66 => { if r[a].cast_signed() <= r[b].cast_signed() { to = target(i.v); } }
+                67 => { if r[a] <= r[b] { to = target(i.v); } }
+                68 => { if r[a].cast_signed() >= r[b].cast_signed() { to = target(i.v); } }
+                69 => { if r[a] >= r[b] { to = target(i.v); } }
+                // IF_32K
+                70 => { if lo(r[a]) == hi(i.v) { to = target(i.v); } }
+                71 => { if lo(r[a]) != hi(i.v) { to = target(i.v); } }
+                72 => { if lo(r[a]).cast_signed() < hi(i.v).cast_signed() { to = target(i.v); } }
+                73 => { if lo(r[a]) < hi(i.v) { to = target(i.v); } }
+                74 => { if lo(r[a]).cast_signed() > hi(i.v).cast_signed() { to = target(i.v); } }
+                75 => { if lo(r[a]) > hi(i.v) { to = target(i.v); } }
+                76 => { if lo(r[a]).cast_signed() <= hi(i.v).cast_signed() { to = target(i.v); } }
+                77 => { if lo(r[a]) <= hi(i.v) { to = target(i.v); } }
+                78 => { if lo(r[a]).cast_signed() >= hi(i.v).cast_signed() { to = target(i.v); } }
+                79 => { if lo(r[a]) >= hi(i.v) { to = target(i.v); } }
+                // IF_64K
+                80 => { if r[a] == wide(i.v) { to = target(i.v); } }
+                81 => { if r[a] != wide(i.v) { to = target(i.v); } }
+                82 => { if r[a].cast_signed() < wide(i.v).cast_signed() { to = target(i.v); } }
+                83 => { if r[a] < wide(i.v) { to = target(i.v); } }
+                84 => { if r[a].cast_signed() > wide(i.v).cast_signed() { to = target(i.v); } }
+                85 => { if r[a] > wide(i.v) { to = target(i.v); } }
+                86 => { if r[a].cast_signed() <= wide(i.v).cast_signed() { to = target(i.v); } }
+                87 => { if r[a] <= wide(i.v) { to = target(i.v); } }
+                88 => { if r[a].cast_signed() >= wide(i.v).cast_signed() { to = target(i.v); } }
+                89 => { if r[a] >= wide(i.v) { to = target(i.v); } }
+                // COMPARE_32
+                90 => { r[a] = flag(lo(r[b]) == lo(r[c])); }
+                91 => { r[a] = flag(lo(r[b]) != lo(r[c])); }
+                92 => { r[a] = flag(lo(r[b]).cast_signed() < lo(r[c]).cast_signed()); }
+                93 => { r[a] = flag(lo(r[b]) < lo(r[c])); }
+                94 => { r[a] = flag(lo(r[b]).cast_signed() > lo(r[c]).cast_signed()); }
+                95 => { r[a] = flag(lo(r[b]) > lo(r[c])); }
+                96 => { r[a] = flag(lo(r[b]).cast_signed() <= lo(r[c]).cast_signed()); }
+                97 => { r[a] = flag(lo(r[b]) <= lo(r[c])); }
+                98 => { r[a] = flag(lo(r[b]).cast_signed() >= lo(r[c]).cast_signed()); }
+                99 => { r[a] = flag(lo(r[b]) >= lo(r[c])); }
+                // COMPARE_64
+                100 => { r[a] = flag(r[b] == r[c]); }
+                101 => { r[a] = flag(r[b] != r[c]); }
+                102 => { r[a] = flag(r[b].cast_signed() < r[c].cast_signed()); }
+                103 => { r[a] = flag(r[b] < r[c]); }
+                104 => { r[a] = flag(r[b].cast_signed() > r[c].cast_signed()); }
+                105 => { r[a] = flag(r[b] > r[c]); }
+                106 => { r[a] = flag(r[b].cast_signed() <= r[c].cast_signed()); }
+                107 => { r[a] = flag(r[b] <= r[c]); }
+                108 => { r[a] = flag(r[b].cast_signed() >= r[c].cast_signed()); }
+                109 => { r[a] = flag(r[b] >= r[c]); }
+                // COMPARE_32K
+                110 => { r[a] = flag(lo(r[b]) == lo(i.v)); }
+                111 => { r[a] = flag(lo(r[b]) != lo(i.v)); }
+                112 => { r[a] = flag(lo(r[b]).cast_signed() < lo(i.v).cast_signed()); }
+                113 => { r[a] = flag(lo(r[b]) < lo(i.v)); }
+                114 => { r[a] = flag(lo(r[b]).cast_signed() > lo(i.v).cast_signed()); }
+                115 => { r[a] = flag(lo(r[b]) > lo(i.v)); }
+                116 => { r[a] = flag(lo(r[b]).cast_signed() <= lo(i.v).cast_signed()); }
+                117 => { r[a] = flag(lo(r[b]) <= lo(i.v)); }
+                118 => { r[a] = flag(lo(r[b]).cast_signed() >= lo(i.v).cast_signed()); }
+                119 => { r[a] = flag(lo(r[b]) >= lo(i.v)); }
+                // COMPARE_64K
+                120 => { r[a] = flag(r[b] == i.v); }
+                121 => { r[a] = flag(r[b] != i.v); }
+                122 => { r[a] = flag(r[b].cast_signed() < i.v.cast_signed()); }
+                123 => { r[a] = flag(r[b] < i.v); }
+                124 => { r[a] = flag(r[b].cast_signed() > i.v.cast_signed()); }
+                125 => { r[a] = flag(r[b] > i.v); }
+                126 => { r[a] = flag(r[b].cast_signed() <= i.v.cast_signed()); }
+                127 => { r[a] = flag(r[b] <= i.v); }
+                128 => { r[a] = flag(r[b].cast_signed() >= i.v.cast_signed()); }
+                129 => { r[a] = flag(r[b] >= i.v); }
+                // MATH_32: add, sub, mul, div_s, div_u, rem_s, rem_u, and, or, xor, shl, shr_s, shr_u, rotl, rotr, and the same order in each fifteen
+                130 => { r[a] = lo(r[b]).wrapping_add(lo(r[c])) as u64; }
+                131 => { r[a] = lo(r[b]).wrapping_sub(lo(r[c])) as u64; }
+                132 => { r[a] = lo(r[b]).wrapping_mul(lo(r[c])) as u64; }
+                133 => { r[a] = div_s32(lo(r[b]), lo(r[c]))? as u64; }
+                134 => { r[a] = div_u32(lo(r[b]), lo(r[c]))? as u64; }
+                135 => { r[a] = rem_s32(lo(r[b]), lo(r[c]))? as u64; }
+                136 => { r[a] = rem_u32(lo(r[b]), lo(r[c]))? as u64; }
+                137 => { r[a] = (lo(r[b]) & lo(r[c])) as u64; }
+                138 => { r[a] = (lo(r[b]) | lo(r[c])) as u64; }
+                139 => { r[a] = (lo(r[b]) ^ lo(r[c])) as u64; }
+                140 => { r[a] = lo(r[b]).wrapping_shl(lo(r[c])) as u64; }
+                141 => { r[a] = lo(r[b]).cast_signed().wrapping_shr(lo(r[c])).cast_unsigned() as u64; }
+                142 => { r[a] = lo(r[b]).wrapping_shr(lo(r[c])) as u64; }
+                143 => { r[a] = lo(r[b]).rotate_left(lo(r[c]) % 32) as u64; }
+                144 => { r[a] = lo(r[b]).rotate_right(lo(r[c]) % 32) as u64; }
+                // MATH_64
+                145 => { r[a] = r[b].wrapping_add(r[c]); }
+                146 => { r[a] = r[b].wrapping_sub(r[c]); }
+                147 => { r[a] = r[b].wrapping_mul(r[c]); }
+                148 => { r[a] = div_s64(r[b], r[c])?; }
+                149 => { r[a] = div_u64(r[b], r[c])?; }
+                150 => { r[a] = rem_s64(r[b], r[c])?; }
+                151 => { r[a] = rem_u64(r[b], r[c])?; }
+                152 => { r[a] = r[b] & r[c]; }
+                153 => { r[a] = r[b] | r[c]; }
+                154 => { r[a] = r[b] ^ r[c]; }
+                155 => { r[a] = r[b].wrapping_shl(lo(r[c])); }
+                156 => { r[a] = r[b].cast_signed().wrapping_shr(lo(r[c])).cast_unsigned(); }
+                157 => { r[a] = r[b].wrapping_shr(lo(r[c])); }
+                158 => { r[a] = r[b].rotate_left(lo(r[c]) % 64); }
+                159 => { r[a] = r[b].rotate_right(lo(r[c]) % 64); }
+                // MATH_32K
+                160 => { r[a] = lo(r[b]).wrapping_add(lo(i.v)) as u64; }
+                161 => { r[a] = lo(r[b]).wrapping_sub(lo(i.v)) as u64; }
+                162 => { r[a] = lo(r[b]).wrapping_mul(lo(i.v)) as u64; }
+                163 => { r[a] = div_s32(lo(r[b]), lo(i.v))? as u64; }
+                164 => { r[a] = div_u32(lo(r[b]), lo(i.v))? as u64; }
+                165 => { r[a] = rem_s32(lo(r[b]), lo(i.v))? as u64; }
+                166 => { r[a] = rem_u32(lo(r[b]), lo(i.v))? as u64; }
+                167 => { r[a] = (lo(r[b]) & lo(i.v)) as u64; }
+                168 => { r[a] = (lo(r[b]) | lo(i.v)) as u64; }
+                169 => { r[a] = (lo(r[b]) ^ lo(i.v)) as u64; }
+                170 => { r[a] = lo(r[b]).wrapping_shl(lo(i.v)) as u64; }
+                171 => { r[a] = lo(r[b]).cast_signed().wrapping_shr(lo(i.v)).cast_unsigned() as u64; }
+                172 => { r[a] = lo(r[b]).wrapping_shr(lo(i.v)) as u64; }
+                173 => { r[a] = lo(r[b]).rotate_left(lo(i.v) % 32) as u64; }
+                174 => { r[a] = lo(r[b]).rotate_right(lo(i.v) % 32) as u64; }
+                // MATH_64K
+                175 => { r[a] = r[b].wrapping_add(i.v); }
+                176 => { r[a] = r[b].wrapping_sub(i.v); }
+                177 => { r[a] = r[b].wrapping_mul(i.v); }
+                178 => { r[a] = div_s64(r[b], i.v)?; }
+                179 => { r[a] = div_u64(r[b], i.v)?; }
+                180 => { r[a] = rem_s64(r[b], i.v)?; }
+                181 => { r[a] = rem_u64(r[b], i.v)?; }
+                182 => { r[a] = r[b] & i.v; }
+                183 => { r[a] = r[b] | i.v; }
+                184 => { r[a] = r[b] ^ i.v; }
+                185 => { r[a] = r[b].wrapping_shl(lo(i.v)); }
+                186 => { r[a] = r[b].cast_signed().wrapping_shr(lo(i.v)).cast_unsigned(); }
+                187 => { r[a] = r[b].wrapping_shr(lo(i.v)); }
+                188 => { r[a] = r[b].rotate_left(lo(i.v) % 64); }
+                189 => { r[a] = r[b].rotate_right(lo(i.v) % 64); }
+                // FLOAT_32
+                190 => { let (x, slow) = float::add32(r[b], r[c]); r[a] = x; more = slow; }
+                191 => { let (x, slow) = float::sub32(r[b], r[c]); r[a] = x; more = slow; }
+                192 => { let (x, slow) = float::mul32(r[b], r[c]); r[a] = x; more = slow; }
+                193 => { let (x, slow) = float::div32(r[b], r[c]); r[a] = x; more = slow; }
+                // FLOAT_64
+                194 => { let (x, slow) = float::add64(r[b], r[c]); r[a] = x; more = slow; }
+                195 => { let (x, slow) = float::sub64(r[b], r[c]); r[a] = x; more = slow; }
+                196 => { let (x, slow) = float::mul64(r[b], r[c]); r[a] = x; more = slow; }
+                197 => { let (x, slow) = float::div64(r[b], r[c]); r[a] = x; more = slow; }
+                LOAD_8X => {
+                    let (at, offset) = (lo(r[b]).wrapping_add(lo(r[c])), lo(i.v));
+                    let Some(x) = load8(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
+                    r[a] = x as u64;
+                    more = near.page(at, offset);
+                }
+                LOAD_16X => {
+                    let (at, offset) = (lo(r[b]).wrapping_add(lo(r[c])), lo(i.v));
+                    let Some(x) = load16(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
+                    r[a] = x as u64;
+                    more = near.page(at, offset);
+                }
+                LOAD_32X => {
+                    let (at, offset) = (lo(r[b]).wrapping_add(lo(r[c])), lo(i.v));
+                    let Some(x) = load32(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
+                    r[a] = x as u64;
+                    more = near.page(at, offset);
+                }
+                LOAD_64X => {
+                    let (at, offset) = (lo(r[b]).wrapping_add(lo(r[c])), lo(i.v));
+                    let Some(x) = load64(memory, at, offset) else { return Err(OUT_OF_BOUNDS) };
+                    r[a] = x;
+                    more = near.page(at, offset);
+                }
+                SCALE_ADD => { r[a] = lo(r[b]).wrapping_add(lo(r[c]).wrapping_mul(lo(i.v))) as u64; }
+                ADD_2 => {
+                    r[a] = lo(r[b]).wrapping_add(lo(i.v)) as u64;
+                    r[c] = lo(r[c]).wrapping_add(hi(i.v)) as u64;
+                }
+                ADD_IF_NE => {
+                    let x = lo(r[a]).wrapping_add(hi(i.v));
+                    r[a] = x as u64;
+                    if x != lo(r[b]) { to = target(i.v); }
+                }
+                ADD_IF => {
+                    let x = lo(r[a]).wrapping_add(hi(i.v));
+                    r[a] = x as u64;
+                    if x != 0 { to = target(i.v); }
+                }
+                GLOBAL_ADD => {
+                    let g = target(i.v);
+                    if g >= globals.len() { return Err(INVALID_CODE) }
+                    more = near.place(GLOBAL, g as u64 >> 9, FAR);
+                    let x = lo(globals[g]).wrapping_add(hi(i.v)) as u64;
+                    globals[g] = x;
+                    r[a] = x;
+                }
+                GLOBAL_SUM => {
+                    let g = target(i.v);
+                    if g >= globals.len() { return Err(INVALID_CODE) }
+                    more = near.place(GLOBAL, g as u64 >> 9, FAR);
+                    globals[g] = lo(r[a]).wrapping_add(hi(i.v)) as u64;
+                }
+                // `run` does the rest.
+                _ => {
+                    *place = Place { now: Frame { f, pc, base }, depth, left };
+                    return Ok(false);
+                }
+            }
+            if left < more {
+                return Err(FUEL);
+            }
+            left -= more;
+            if to != pc {
+                // Going back has to have taken fuel, or this might never end.
+                if to < pc && n == 0 {
+                    return Err(INVALID_CODE);
+                }
+                let far = near.jump(f, pc, to);
+                if left < far {
+                    return Err(FUEL);
+                }
+                left -= far;
+                pc = to;
+            }
+        }
+        if left >= entered {
+            return Err(INVALID_CODE);
+        }
+        if calls {
+            if depth >= frames.len() {
+                return Err(CALL_STACK);
+            }
             let to = base + at;
-            enter(module, &mut near, stack, next, to, &mut left)?;
-            frames.push(Frame { f, pc, base });
+            left = enter(module, near, stack, next, to, left)?;
+            frames[depth] = Frame { f, pc, base };
+            depth += 1;
             f = next;
             pc = 0;
             base = to;
         } else {
-            let Some(back) = frames.pop() else { return Ok(()) };
+            if depth == 0 || depth > frames.len() {
+                place.left = left;
+                return Ok(true);
+            }
+            depth -= 1;
+            let back = frames[depth];
             f = back.f;
             pc = back.pc;
             base = back.base;
+        }
+    }
+}
+
+/// Runs the module's own function `first`, whose arguments are the first values of `stack`, and leaves its
+/// results there.
+#[total]
+fn run(module: &Module, memory: &mut Memory, globals: &mut [u64], table: &[usize], dropped: &mut [bool], input: &[u8], out: &mut Vec<u8>, echo: bool, stack: &mut [u64], first: usize, fuel: u64) -> Result<(), u8>
+{
+    if stack.len() != MAX_STACK + WINDOW {
+        return Err(INVALID_CODE);
+    }
+    let mut near = Near::new();
+    let nothing = Frame { f: 0, pc: 0, base: 0 };
+    let mut frames: Vec<Frame> = Vec::with_capacity(MAX_FRAMES);
+    frames.resize(MAX_FRAMES - 1, nothing);
+    let left = enter(module, &mut near, stack, first, 0, fuel)?;
+    let mut place = Place { now: Frame { f: first, pc: 0, base: 0 }, depth: 0, left };
+    loop {
+        let entered = place.left;
+        if steps(module, stack, &mut frames, memory, globals, &mut near, &mut place)? {
+            return Ok(());
+        }
+        // An instruction that `steps` leaves to be done here, and that has taken fuel, or this might not end.
+        let Place { now, depth, left } = place;
+        let Frame { f, pc, base } = now;
+        if left >= entered || f >= module.funcs.len() || base > MAX_STACK || pc == 0 || pc > module.funcs[f].code.len() {
+            return Err(INVALID_CODE);
+        }
+        let i = module.funcs[f].code[pc - 1];
+        let r: &mut [u64] = &mut stack[base..base + WINDOW];
+        let mut fuel = left;
+        if i.op == JUMP_N {
+            if !shift(r, i.b as usize, i.a as usize, i.c as usize) {
+                return Err(INVALID_CODE);
+            }
+            let to = target(i.v);
+            charge(&mut fuel, near.jump(f, pc, to))?;
+            place = Place { now: Frame { f, pc: to, base }, depth, left: fuel };
+        } else if i.op == RETURN_N {
+            if !shift(r, i.b as usize, 0, i.c as usize) {
+                return Err(INVALID_CODE);
+            }
+            if depth == 0 || depth > frames.len() {
+                return Ok(());
+            }
+            place = Place { now: frames[depth - 1], depth: depth - 1, left: fuel };
+        } else {
+            let next = other(i, r, module, memory, table, dropped, input, out, echo, &mut near, &mut fuel)?;
+            if next != NOWHERE {
+                if depth >= frames.len() {
+                    return Err(CALL_STACK);
+                }
+                let to = base + i.a as usize;
+                fuel = enter(module, &mut near, stack, next, to, fuel)?;
+                frames[depth] = now;
+                place = Place { now: Frame { f: next, pc: 0, base: to }, depth: depth + 1, left: fuel };
+            } else {
+                place.left = fuel;
+            }
         }
     }
 }

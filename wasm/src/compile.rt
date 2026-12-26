@@ -78,6 +78,12 @@ const ELSE_ARM: u8 = 3;
 /// How many bytes an open block takes.
 const BLOCK_BYTES: usize = 16;
 
+/// The places of some functions of two values in `ops`' order.
+const SUB: u8 = 1;
+const MUL: u8 = 2;
+const AND: u8 = 7;
+const SHL: u8 = 10;
+
 /// What the last instruction made allows: nothing, that fuel is added to it (`STEP`), or also that its
 /// result goes to another slot (`RESULT`).
 const FIXED: u8 = 0;
@@ -98,6 +104,8 @@ pub struct Builder {
     results: usize,
     cost: u64,
     last: u8,
+    /// No jump goes to an instruction after this one, so those from here on can become one.
+    fence: usize,
     /// Whether anything can reach the next instruction.
     live: bool,
     ended: bool,
@@ -180,7 +188,7 @@ impl Builder {
     pub fn new() -> Builder {
         Builder {
             code: Vec::new(), open: Vec::new(), top: Vec::new(), height: 0, locals: 0, results: 0, cost: 0,
-            last: FIXED, live: true, ended: false, code_room: 0, open_room: 0, memory: 0,
+            last: FIXED, fence: 0, live: true, ended: false, code_room: 0, open_room: 0, memory: 0,
         }
     }
 
@@ -268,11 +276,39 @@ impl Builder {
         Ok(())
     }
 
+    /// The instruction `back` places before the next one, if no jump goes between it and the next one.
+    #[total]
+    fn before(&self, back: usize) -> Option<Ins> {
+        let n = self.code.len();
+        if n < back || n - back < self.fence {
+            return None;
+        }
+        self.code.get(n - back).copied()
+    }
+
+    /// Takes the last instruction away, for one that does its work too and costs as much more.
+    #[total]
+    fn absorb(&mut self) {
+        if let Some(was) = self.code.pop() {
+            self.cost = self.cost.saturating_add(was.n as u64);
+        }
+        self.last = FIXED;
+    }
+
     /// Copies a waiting value to a slot. It costs nothing by itself: what it stands for is still to be charged.
     #[total]
     fn fetch(&mut self, it: Value, to: u16) -> Result<(), u8> {
         if it.kind == LOCAL {
-            self.put(Ins { op: COPY, n: 0, a: to, b: (it.v & 0xffff) as u16, c: 0, v: 0 })?;
+            let from = (it.v & 0xffff) as u16;
+            if let Some(was) = self.before(1) {
+                let k = self.code.len();
+                if was.op == COPY && k > 0 {
+                    self.code[k - 1] = Ins { op: COPY_2, n: was.n, a: was.a, b: was.b, c: to, v: from as u64 };
+                    self.last = STEP;
+                    return Ok(());
+                }
+            }
+            self.put(Ins { op: COPY, n: 0, a: to, b: from, c: 0, v: 0 })?;
         } else {
             self.put(Ins { op: CONST, n: 0, a: to, b: 0, c: 0, v: it.v })?;
         }
@@ -393,6 +429,7 @@ impl Builder {
             at = before;
         }
         self.last = FIXED;
+        self.fence = self.code.len();
     }
 
     /// Nothing can reach the next instruction.
@@ -522,19 +559,37 @@ impl Builder {
                 let kind = was.op.saturating_sub(first);
                 let kind = if is { kind } else { opposite(kind) };
                 let constant = if group == IF_32K || group == IF_64K { was.v << 32 } else { 0 };
-                self.code.pop();
-                self.cost = self.cost.saturating_add(was.n as u64);
+                self.absorb();
+                if group == IF_32 && kind == 1 {
+                    if let Some(step) = self.before(1) {
+                        let (x, y) = if step.a == was.b { (was.b, was.c) } else { (was.c, was.b) };
+                        if step.op == MATH_32K && step.a == step.b && step.a == x {
+                            self.absorb();
+                            return self.make(ADD_IF_NE, x, y, 0, step.v << 32 | to, FIXED);
+                        }
+                    }
+                }
                 return self.make(group.saturating_add(kind), was.b, was.c, 0, constant | to, FIXED);
             }
+            if was.op == MATH_32K + AND {
+                self.absorb();
+                return self.make(if is { IF_AND } else { UNLESS_AND }, was.b, 0, 0, was.v << 32 | to, FIXED);
+            }
             if was.op == EQZ_32 {
-                self.code.pop();
-                self.cost = self.cost.saturating_add(was.n as u64);
+                self.absorb();
                 return self.make(if is { UNLESS } else { IF }, was.b, 0, 0, to, FIXED);
             }
             if was.op == EQZ_64 {
-                self.code.pop();
-                self.cost = self.cost.saturating_add(was.n as u64);
+                self.absorb();
                 return self.make(if is { IF_64K } else { IF_64K + 1 }, was.b, 0, 0, to, FIXED);
+            }
+        }
+        if is && it.kind == LOCAL {
+            if let Some(step) = self.before(1) {
+                if step.op == MATH_32K && step.a == step.b && step.a as u64 == it.v {
+                    self.absorb();
+                    return self.make(ADD_IF, step.a, 0, 0, step.v << 32 | to, FIXED);
+                }
             }
         }
         let a = self.operand(it, self.height)?;
@@ -568,6 +623,7 @@ impl Builder {
                 self.pay()?;
                 start = index(self.code.len());
                 self.last = FIXED;
+                self.fence = self.code.len();
                 self.cost = if takes > 0 { 0 } else { 1 };
             } else {
                 self.cost = self.cost.saturating_add(1);
@@ -737,6 +793,46 @@ impl Builder {
         Ok(any)
     }
 
+    /// Two additions of constants, of which the last is to a local itself, become one instruction.
+    #[total]
+    fn pair(&mut self) {
+        let (Some(x), Some(y)) = (self.before(2), self.before(1)) else { return };
+        let n = x.n as u64 + y.n as u64;
+        let k = self.code.len();
+        if x.op == MATH_32K && y.op == MATH_32K && y.a == y.b && n <= 255 && k > 1 {
+            self.code.pop();
+            self.code[k - 2] = Ins { op: ADD_2, n: (n & 255) as u8, a: x.a, b: x.b, c: y.a, v: y.v << 32 | low(x.v) as u64 };
+            self.last = STEP;
+        }
+    }
+
+    /// A `GLOBAL_SET` of a global plus or minus a constant becomes one instruction with what comes before it.
+    #[total]
+    fn moved(&mut self) {
+        let (Some(sum), Some(it)) = (self.before(2), self.before(1)) else { return };
+        let n = sum.n as u64 + it.n as u64;
+        let k = self.code.len();
+        let by = if sum.op == MATH_32K { low(sum.v) } else if sum.op == MATH_32K + SUB { 0u32.wrapping_sub(low(sum.v)) } else { return };
+        if it.op != GLOBAL_SET || it.a != sum.a || n > 255 || k < 2 {
+            return;
+        }
+        let v = (by as u64) << 32 | low(it.v) as u64;
+        if let Some(from) = self.before(3) {
+            let n = n + from.n as u64;
+            if k > 2 && from.op == GLOBAL_GET && from.v == it.v && from.a == sum.b && from.a as usize >= self.locals && n <= 255 {
+                self.code.pop();
+                self.code.pop();
+                self.code[k - 3] = Ins { op: GLOBAL_ADD, n: (n & 255) as u8, a: sum.a, b: 0, c: 0, v };
+                return;
+            }
+        }
+        // What the sum was put in has no use left, unless it is a local.
+        if sum.a as usize >= self.locals {
+            self.code.pop();
+            self.code[k - 2] = Ins { op: GLOBAL_SUM, n: (n & 255) as u8, a: sum.b, b: 0, c: 0, v };
+        }
+    }
+
     /// `local.set`, or `local.tee`.
     #[total]
     fn set(&mut self, x: u32, tee: bool) -> Result<(), u8> {
@@ -748,6 +844,7 @@ impl Builder {
             let k = self.code.len();
             if made && !kept && k > 0 {
                 self.code[k - 1].a = to;
+                self.pair();
             } else if it.kind == SLOT {
                 let b = self.place(self.height);
                 self.result(COPY, to, b, 0, 0)?;
@@ -780,6 +877,22 @@ impl Builder {
             let b = self.operand(y, at.saturating_add(1))?;
             self.result(constant.saturating_add(if compares { mirrored(k) } else { k }), to, b, 0, x.v)?;
         } else {
+            if plain == MATH_32 && k == 0 {
+                // An addition of what was just multiplied by a constant.
+                let of_y = self.just_made(y, at.saturating_add(1));
+                let (other, place) = if of_y { (x, at) } else { (y, at.saturating_add(1)) };
+                if (of_y || self.just_made(x, at)) && other.kind != CONSTANT {
+                    if let Some(was) = self.before(1) {
+                        let by = if was.op == MATH_32K + MUL { was.v } else if was.op == MATH_32K + SHL { 1 << (was.v % 32) } else { 0 };
+                        if by != 0 {
+                            self.absorb();
+                            let b = self.operand(other, place)?;
+                            self.result(SCALE_ADD, to, b, was.b, by)?;
+                            return self.push_slot();
+                        }
+                    }
+                }
+            }
             let b = self.operand(x, at)?;
             let c = self.operand(y, at.saturating_add(1))?;
             self.result(plain.saturating_add(k), to, b, c, 0)?;
@@ -835,7 +948,20 @@ impl Builder {
             0x32 => LOAD_16_S64,
             _ => LOAD_32_S64,
         };
-        self.unary(load, offset as u64)
+        let it = self.pop()?;
+        let a = self.place(self.height);
+        if self.just_made(it, self.height) && (load <= LOAD_64) {
+            if let Some(was) = self.before(1) {
+                if was.op == MATH_32 {
+                    self.absorb();
+                    self.result(LOAD_8X + (load - LOAD_8), a, was.b, was.c, offset as u64)?;
+                    return self.push_slot();
+                }
+            }
+        }
+        let b = self.operand(it, self.height)?;
+        self.result(load, a, b, 0, offset as u64)?;
+        self.push_slot()
     }
 
     #[total]
@@ -1224,6 +1350,7 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
                 let it = b.pop()?;
                 let a = b.operand(it, b.height)?;
                 b.make(GLOBAL_SET, a, 0, 0, i as u64, STEP)?;
+                b.moved();
             }
         }
     } else if op == 0x00 {

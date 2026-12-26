@@ -40,7 +40,9 @@ def bits(t, v):
     return v & (0xffffffff if t == "i32" else 2**64 - 1)
 
 
-def wasmtime_run(module):
+def wasmtime_run(module, arguments=None):
+    """What Wasmtime makes of a module, and the calls: each function's with zeros, or once with each list given
+    in `arguments`, unless it takes none."""
     engine = wasmtime.Engine()
     store = wasmtime.Store(engine)
     m = wasmtime.Module(engine, module)
@@ -54,15 +56,16 @@ def wasmtime_run(module):
         item = exports[e.name]
         if isinstance(item, wasmtime.Func):
             ty = item.type(store)
-            args = [(int({"i32": 0x7f, "i64": 0x7e, "f32": 0x7d, "f64": 0x7c}[str(p)]), 0) for p in ty.params]
-            calls.append(("invoke", e.name, args, 10**9))
-            try:
-                r = item(store, *[0 if a[0] in (0x7f, 0x7e) else 0.0 for a in args])
-                rs = [] if r is None else (list(r) if isinstance(r, (list, tuple)) else [r])
-                res = ty.results
-                out.append("ok" + "".join(f" {res[i]}:{bits(str(res[i]), rs[i])}" for i in range(len(res))))
-            except wasmtime.Trap as t:
-                out.append("trap: " + TRAPS.get(str(t.trap_code).split(".")[-1], str(t.trap_code)))
+            kinds = [{"i32": 0x7f, "i64": 0x7e, "f32": 0x7d, "f64": 0x7c}[str(p)] for p in ty.params]
+            for args in arguments if arguments and kinds else [[(k, 0) for k in kinds]]:
+                calls.append(("invoke", e.name, args, 10**9))
+                try:
+                    r = item(store, *[v if k in (0x7f, 0x7e) else 0.0 for k, v in args])
+                    rs = [] if r is None else (list(r) if isinstance(r, (list, tuple)) else [r])
+                    res = ty.results
+                    out.append("ok" + "".join(f" {res[i]}:{bits(str(res[i]), rs[i])}" for i in range(len(res))))
+                except wasmtime.Trap as t:
+                    out.append("trap: " + TRAPS.get(str(t.trap_code).split(".")[-1], str(t.trap_code)))
         elif isinstance(item, wasmtime.Global):
             t = str(item.type(store).content)
             calls.append(("get", e.name))

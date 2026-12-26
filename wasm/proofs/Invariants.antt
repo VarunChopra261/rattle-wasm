@@ -98,15 +98,21 @@ reader-s_leb = record {
       × (now.args.pos.old ≤ length now.b.now → now.pos.old ≤ length now.b.now);
 }
 
+abbrev pub exec-enter : given.exec-enter-given
+exec-enter = record { loop-i = λ _. ⊤; loop-i-measure = λ now. now.from + now.n - now.i }
+
 abbrev pub exec-steps : given.exec-steps-given
 exec-steps = record {
-  loop-pc = λ now. now.left ≤ now.left-initial;
+  -- Each stay in a call takes fuel.
+  loop-f = λ now. now.left ≤ now.place.old.left × length now.stack.old ≡ 1114112;
+  loop-f-measure = λ now. now.left;
+  loop-pc = λ now. now.left ≤ now.entered;
   -- An instruction takes fuel, or the next one is further on.
   loop-pc-measure = λ now. now.left * 18446744073709551616 + (18446744073709551615 - now.pc);
 }
 
 abbrev pub exec-run : given.exec-run-given
-exec-run = record { loop-f = λ now. length now.stack.old ≡ 1114112; loop-f-measure = λ now. now.left }
+exec-run = record { loop-module = λ now. length now.stack.old ≡ 1114112; loop-module-measure = λ now. now.place.left }
 
 abbrev pub exec-instantiate : given.exec-instantiate-given
 exec-instantiate = record {

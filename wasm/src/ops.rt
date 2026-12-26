@@ -94,6 +94,12 @@ pub const STORE_64K: u8 = 44;
 pub const IF: u8 = 45;
 pub const UNLESS: u8 = 46;
 
+/// Pairs in one. [a] = [b], then [c] = [v].
+pub const COPY_2: u8 = 47;
+/// Go to v if the bits of [a] that v's high 32 bits have aren't all 0, or if they are.
+pub const IF_AND: u8 = 48;
+pub const UNLESS_AND: u8 = 49;
+
 /// Comparisons in a jump: go to v if [a] and [b] compare so. The first ten compare 32 bits, the next
 /// ten 64. In the ones after those, v's high 32 bits stand in for [b], with their sign for 64 bits.
 /// Within each ten, the order is WebAssembly's: eq, ne, lt_s, lt_u, gt_s, gt_u, le_s, le_u, ge_s, ge_u.
@@ -116,3 +122,20 @@ pub const MATH_64K: u8 = 175;
 /// The common functions of two floats, 32 bits and 64: add, sub, mul, div.
 pub const FLOAT_32: u8 = 190;
 pub const FLOAT_64: u8 = 194;
+
+/// More pairs in one, on 32 bits. Loads: [a] = what is at ([b] + [c]) + v.
+pub const LOAD_8X: u8 = 198;
+pub const LOAD_16X: u8 = 199;
+pub const LOAD_32X: u8 = 200;
+pub const LOAD_64X: u8 = 201;
+/// [a] = [b] + [c] * v.
+pub const SCALE_ADD: u8 = 202;
+/// [a] = [b] + v's low half, then [c] += its high half.
+pub const ADD_2: u8 = 203;
+/// [a] += v's high half, then go to v if [a] isn't [b], or isn't 0.
+pub const ADD_IF_NE: u8 = 204;
+pub const ADD_IF: u8 = 205;
+/// [a] = global v += v's high half, and global v = [a] + v's high half: how a function makes room on its
+/// own stack in memory, and gives it back.
+pub const GLOBAL_ADD: u8 = 206;
+pub const GLOBAL_SUM: u8 = 207;
