@@ -4,6 +4,10 @@ A WebAssembly plugin runner written in [Rattle](https://github.com/anthropics/ra
 Rust-like language with proofs. Rattle checks a proof that a plugin can't read or write any memory
 but its own, whatever the plugin's bytes are.
 
+> This project is complete, and no new features are planned. If you're using it,
+> [open an issue](https://github.com/VarunChopra261/rattle-wasm/issues) and tell us what for. Bug reports are
+> welcome. For busy production apps, consider [Wasmtime](https://github.com/bytecodealliance/wasmtime).
+
 ```console
 $ printf 'hello\n' | tools/wasm-run plugins/sha256.wasm
 5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03
