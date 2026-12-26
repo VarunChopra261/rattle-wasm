@@ -975,7 +975,9 @@ fn steps(module: &Module, stack: &mut [u64], frames: &mut [Frame], memory: &mut 
             r[a] = if i.op == TRUNCATE { float::truncate(op, r[b])? } else { float::two(op, r[b], r[c])? };
         } else if calls {
             if depth >= frames.len() {
-                return Err(CALL_STACK);
+                // `run` makes room, and the call.
+                *place = Place { now: Frame { f, pc, base }, depth, left };
+                return Ok(false);
             }
             let to = base + at;
             left = enter(module, near, stack, next, to, left)?;
@@ -1008,8 +1010,9 @@ fn run(module: &Module, memory: &mut Memory, globals: &mut [u64], table: &[usize
     }
     let mut near = Near::new();
     let nothing = Frame { f: 0, pc: 0, base: 0 };
-    let mut frames: Vec<Frame> = Vec::with_capacity(MAX_FRAMES);
-    frames.resize(MAX_FRAMES - 1, nothing);
+    // The callers' places. It grows when calls go deeper, so that a small call costs little.
+    let mut frames: Vec<Frame> = Vec::new();
+    frames.resize(32, nothing);
     let left = enter(module, &mut near, stack, first, 0, fuel)?;
     let mut place = Place { now: Frame { f: first, pc: 0, base: 0 }, depth: 0, left };
     loop {
@@ -1042,10 +1045,16 @@ fn run(module: &Module, memory: &mut Memory, globals: &mut [u64], table: &[usize
             }
             place = Place { now: frames[depth - 1], depth: depth - 1, left: fuel };
         } else {
-            let next = other(i, r, module, memory, table, dropped, input, out, echo, &mut near, &mut fuel)?;
+            let next = if i.op == CALL { target(i.v) } else { other(i, r, module, memory, table, dropped, input, out, echo, &mut near, &mut fuel)? };
             if next != NOWHERE {
-                if depth >= frames.len() {
+                if depth >= MAX_FRAMES - 1 {
                     return Err(CALL_STACK);
+                }
+                if depth >= frames.len() {
+                    frames.resize(if depth < MAX_FRAMES / 2 { depth * 2 } else { MAX_FRAMES - 1 }, nothing);
+                }
+                if depth >= frames.len() {
+                    return Err(INVALID_CODE);
                 }
                 let to = base + i.a as usize;
                 fuel = enter(module, &mut near, stack, next, to, fuel)?;

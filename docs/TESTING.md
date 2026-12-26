@@ -23,6 +23,7 @@ To rebuild the sample plugins you also need clang (with its `wasm32` target) and
 | `python3 tests/limits/run_limits.py RUNNER` | That fuel bounds time (bulk work, far places, slow floats), that loading stays within its memory, sizes, and malformed binaries. Needs about 2 GiB of free memory |
 | `python3 tests/wrapper/run_wrapper.py [RUNNER]` | That `tools/wasm-run` passes on a plugin's output byte for byte, final newline or not, and doesn't take a fake result in it for the runner's own status, and that its time limit holds, even when the script is killed |
 | `python3 tests/fuzz/differential.py RUNNER COUNT [SEED]` | Random valid modules, compared with Wasmtime call by call. Disagreements are saved as `/tmp/disagree-N.wasm` |
+| `python3 tests/fuzz/idioms.py RUNNER COUNT [SEED]` | Made-up functions full of the sequences that the runner merges into one instruction, and of jumps and changes between their parts, compared with Wasmtime. Disagreements are saved as `/tmp/disagree-idioms-N.wat` |
 | `python3 tests/fuzz/mutate.py RUNNER COUNT [SEED]` | Damaged modules and noise; any crash or hang is saved as `/tmp/mutant-N.wasm` |
 
 ## Stress testing
@@ -33,7 +34,7 @@ Wasmtime on a valid module in the supported subset. A trap with a sensible messa
 
 Ideas that go further than the suites above:
 
-- Long fuzz campaigns with new seeds: `differential.py` and `mutate.py` with COUNT in the millions.
+- Long fuzz campaigns with new seeds: `differential.py`, `idioms.py` and `mutate.py` with COUNT in the millions.
 - Big modules: tens of thousands of functions, deeply nested blocks, huge `br_table`s, data segments
   near the memory's size, many element segments.
 - Long runs: plugins that run billions of instructions, with `--fuel` near its maximum.

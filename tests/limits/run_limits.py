@@ -299,6 +299,19 @@ def main():
         got = out.decode(errors="replace").splitlines()[0] if out else f"no answer (exit {rc})"
         report(rc == 0 and got == want, name, what, got)
 
+    # Calls in progress: 20,000 and no more, and a list of them that grows on the way must lose none.
+    deep = module([([I32], [I32])], [(0, [], b"\x20\x00\x04\x7f\x20\x00" + i32c(1) + b"\x6b\x10\x00" + i32c(1) + b"\x6a\x05" + i32c(1) + END)])
+    depths = [1, 31, 32, 33, 63, 64, 65, 9_999, 10_000, 19_999, 20_000]
+    path = job_file(deep, [("invoke", "go", [(I32, n)], FUEL) for n in depths])
+    _, out, _, _, _ = run_file(runner, path, timeout=60)
+    os.unlink(path)
+    want = [f"ok i32:{n + 1}" for n in depths[:-1]] + ["trap: call stack exhausted"]
+    report(out.decode().splitlines()[1:] == want, "call-depth", "calls 1 to 20,001 deep", "the 20,001st is refused" if out.decode().splitlines()[1:] == want else out.decode()[-200:])
+    path = job_file(deep, [("invoke", "go", [(I32, 1)], FUEL)] * 20_000)
+    _, out, _, _, cpu = run_file(runner, path, timeout=60)
+    os.unlink(path)
+    report(out.count(b"ok i32:2") == 20_000 and cpu < 0.2, "small-calls", "20,000 small calls in a job", f"{cpu * 50:.1f} microseconds each (limit 10)")
+
     # The input, written to the job file piece by piece so that this script stays small.
     m = module([([], [I32])], [(0, [], b"\x10\x00")], imports=[("env", "input_len", 0)])
     head = w.job(m, [("invoke", "go", [], 1000)], input_bytes=b"")

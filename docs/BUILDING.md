@@ -38,9 +38,11 @@ release `rattle-toolchain-3237c14`.
 | Path | What it holds |
 |---|---|
 | `wasm/src/memory.rt` | `Memory`, the only holder of a plugin's bytes, with the sandbox's contracts |
-| `wasm/src/module.rt`, `compile.rt`, `reader.rt` | Decoding a module and its functions' code |
+| `wasm/src/module.rt`, `reader.rt` | Decoding a module |
+| `wasm/src/ops.rt` | The runner's own instructions, 16 bytes each, which name their operands by number |
+| `wasm/src/compile.rt` | Translating a function into those, once, when the module loads |
 | `wasm/src/exec.rt` | The interpreter, and building an instance |
-| `wasm/src/float.rt` | Float instructions |
+| `wasm/src/float.rt` | Float arithmetic |
 | `wasm/src/host.rt` | The functions a plugin may import |
 | `wasm/src/job.rt` | Reading a job (module, input, calls) and writing the results |
 | `wasm/src/main.rt`, `cli.rt` | `main` and its contract; standard input and output |
